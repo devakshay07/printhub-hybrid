@@ -109,9 +109,9 @@
         <div id="dropzone" class="fade-in relative bg-white dark:bg-slate-900 border-2 border-dashed border-blue-300 dark:border-blue-900/60 hover:border-blue-500 dark:hover:border-blue-500 hover:bg-blue-50/40 dark:hover:bg-blue-950/20 transition-all duration-200 rounded-3xl p-6 sm:p-8 text-center shadow-xs flex flex-col items-center justify-center gap-4 overflow-hidden">
             <!-- Hidden inputs for direct source routing -->
             <input type="file" id="file-input-gallery" multiple accept="image/*" class="hidden">
-            <input type="file" id="file-input-docs" multiple accept=".pdf,application/pdf" class="hidden">
+            <input type="file" id="file-input-docs" multiple accept=".pdf,application/pdf,.docx,.doc,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword" class="hidden">
             <input type="file" id="file-input-camera" accept="image/*" capture="environment" class="hidden">
-            <input type="file" id="file-input" multiple accept=".pdf,application/pdf,image/*" class="hidden">
+            <input type="file" id="file-input" multiple accept=".pdf,application/pdf,image/*,.docx,.doc,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword" class="hidden">
 
             <div class="w-14 h-14 bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 rounded-2xl flex items-center justify-center dropzone-pulse border border-blue-100 dark:border-blue-900 pointer-events-none">
                 <i data-lucide="upload-cloud" class="w-7 h-7"></i>
@@ -297,6 +297,26 @@
                     <i data-lucide="copy" class="w-3.5 h-3.5"></i>
                     <span id="copy-pin-text">Copy PIN</span>
                 </button>
+            </div>
+            
+            <!-- LIVE ORDER STATUS & REJECTION FEEDBACK -->
+            <div id="otp-live-status-card" class="bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900/60 rounded-2xl p-3.5 mb-4 text-left transition-all">
+                <div class="flex items-center justify-between mb-1">
+                    <span class="text-[10px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-300">Live Spooler Status</span>
+                    <span id="otp-status-badge" class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 text-blue-700 dark:bg-blue-900/70 dark:text-blue-300">
+                        <span class="w-2 h-2 rounded-full bg-blue-500 animate-pulse"></span> Queued
+                    </span>
+                </div>
+                <p id="otp-status-message" class="text-xs text-slate-600 dark:text-slate-300 font-medium">Order queued. Counter print station has received your files.</p>
+                <div id="otp-rejection-alert" class="hidden mt-2 pt-2 border-t border-rose-200 dark:border-rose-900/70 text-xs text-rose-700 dark:text-rose-300 font-bold">
+                    <div class="flex items-start gap-1.5">
+                        <i data-lucide="alert-circle" class="w-4 h-4 text-rose-600 shrink-0 mt-0.5"></i>
+                        <div>
+                            <span>Order Cancelled: </span>
+                            <span id="otp-rejection-reason" class="font-normal text-rose-600 dark:text-rose-400"></span>
+                        </div>
+                    </div>
+                </div>
             </div>
             
             <div class="bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300 p-3 rounded-xl text-xs font-medium mb-5 text-left flex items-start gap-2.5">
@@ -743,6 +763,7 @@ async function handleFiles(e) {
 
             const nameLower = file.name.toLowerCase();
             const isPdf = file.type === 'application/pdf' || nameLower.endsWith('.pdf');
+            const isDocx = nameLower.endsWith('.docx') || nameLower.endsWith('.doc') || file.type.includes('word') || file.type.includes('officedocument');
             const isImage = file.type.startsWith('image/') || nameLower.match(/\.(jpg|jpeg|png|webp|gif)$/);
 
             let totalPages = 1;
@@ -760,6 +781,9 @@ async function handleFiles(e) {
                     console.warn("Could not calculate PDF pages with PDFLib, defaulting to 1:", err);
                     totalPages = 1;
                 }
+            } else if (isDocx) {
+                detectedType = nameLower.endsWith('.docx') ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' : 'application/msword';
+                totalPages = 1;
             } else if (isImage) {
                 detectedType = file.type || 'image/jpeg';
             }
@@ -778,6 +802,7 @@ async function handleFiles(e) {
                     colorMode: 'bw',
                     sides: 'single',
                     layout: '1-up',
+                    paperSize: 'a4',
                     pageRange: ''
                 }
             });
@@ -901,6 +926,8 @@ function renderFileList() {
             previewHtml = `<img src="${f.objectUrl || ''}" class="w-12 h-12 object-cover rounded-xl shrink-0 border border-slate-200 dark:border-slate-700 shadow-xs">`;
         } else if (f.type === 'application/pdf') {
             previewHtml = `<div class="w-12 h-12 bg-red-50 dark:bg-red-950/50 rounded-xl flex items-center justify-center shrink-0 border border-red-100 dark:border-red-900 shadow-xs"><i data-lucide="file-text" class="w-6 h-6 text-red-500"></i></div>`;
+        } else if (f.name.toLowerCase().endsWith('.docx') || f.name.toLowerCase().endsWith('.doc') || f.type.includes('word') || f.type.includes('officedocument')) {
+            previewHtml = `<div class="w-12 h-12 bg-blue-50 dark:bg-blue-950/60 rounded-xl flex flex-col items-center justify-center shrink-0 border border-blue-200 dark:border-blue-900 text-blue-600 dark:text-blue-400 font-bold shadow-xs"><i data-lucide="file-text" class="w-5 h-5 mb-0.5"></i><span class="text-[9px]">DOCX</span></div>`;
         }
 
         const isBw = (f.config.colorMode === 'bw');
@@ -954,7 +981,7 @@ function renderFileList() {
                 </div>
             </div>
             
-            <div class="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-2.5 sm:gap-3 bg-slate-50/70 dark:bg-slate-950/60 rounded-2xl p-3 border border-slate-100 dark:border-slate-800/80">
+            <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-6 gap-2.5 sm:gap-3 bg-slate-50/70 dark:bg-slate-950/60 rounded-2xl p-3 border border-slate-100 dark:border-slate-800/80">
                 <!-- COPIES STEPPER -->
                 <div class="flex flex-col gap-1.5">
                     <label class="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Copies</label>
@@ -987,6 +1014,25 @@ function renderFileList() {
                         </button>
                         <button type="button" onclick="updateConfig('${f.id}', 'sides', 'double')" class="rounded-lg text-xs font-bold transition-all flex items-center justify-center select-none ${!isSingle ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}">
                             Double
+                        </button>
+                    </div>
+                </div>
+
+                <!-- PAPER SIZE PICKER -->
+                <div class="flex flex-col gap-1.5">
+                    <label class="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider flex items-center justify-between">
+                        <span>Paper Size</span>
+                        <span class="text-blue-600 dark:text-blue-400 font-bold uppercase">${f.config.paperSize || 'a4'}</span>
+                    </label>
+                    <div class="grid grid-cols-3 h-10 bg-slate-200/70 dark:bg-slate-800 rounded-xl p-1 gap-1">
+                        <button type="button" onclick="updateConfig('${f.id}', 'paperSize', 'a4')" class="rounded-lg text-[11px] font-bold transition-all flex items-center justify-center select-none ${(f.config.paperSize || 'a4') === 'a4' ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}">
+                            A4
+                        </button>
+                        <button type="button" onclick="updateConfig('${f.id}', 'paperSize', 'legal')" class="rounded-lg text-[11px] font-bold transition-all flex items-center justify-center select-none ${f.config.paperSize === 'legal' ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}" title="Legal Size (+₹1/pg)">
+                            Legal
+                        </button>
+                        <button type="button" onclick="updateConfig('${f.id}', 'paperSize', 'a3')" class="rounded-lg text-[11px] font-bold transition-all flex items-center justify-center select-none ${f.config.paperSize === 'a3' ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'}" title="A3 Double Sheet (2x Rate)">
+                            A3
                         </button>
                     </div>
                 </div>
@@ -1099,7 +1145,18 @@ function calculateTotal() {
         if (f.config.layout === '2-up') sheets = Math.ceil(pagesToPrint / 2);
         else if (f.config.layout === '4-up') sheets = Math.ceil(pagesToPrint / 4);
         
-        const rate = f.config.colorMode === 'color' ? RATES.color : RATES.bw;
+        if (f.config.sides === 'double') {
+            sheets = Math.ceil(sheets / 2);
+        }
+
+        let rate = f.config.colorMode === 'color' ? RATES.color : RATES.bw;
+        const paperSize = f.config.paperSize || 'a4';
+        if (paperSize === 'a3') {
+            rate = rate * 2;
+        } else if (paperSize === 'legal') {
+            rate = rate + 1;
+        }
+
         total += (sheets * f.config.copies * rate);
     });
     
@@ -1365,6 +1422,20 @@ async function generatePrintReadyPdf(f) {
                 ctx.fillStyle = '#FFFFFF';
                 ctx.fillRect(0, 0, canvas.width, canvas.height);
                 ctx.drawImage(img, 0, 0);
+
+                // True Grayscale Bit-Stripping: Strip chroma to single luminance for B&W
+                if (f.config.colorMode === 'bw') {
+                    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    const d = imgData.data;
+                    for (let p = 0; p < d.length; p += 4) {
+                        const gray = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+                        d[p] = gray;
+                        d[p + 1] = gray;
+                        d[p + 2] = gray;
+                    }
+                    ctx.putImageData(imgData, 0, 0);
+                }
+
                 canvas.toBlob(blob => {
                     if (!blob) return reject(new Error('Canvas toBlob failed'));
                     blob.arrayBuffer().then(buf => resolve(new Uint8Array(buf))).catch(reject);
@@ -1386,6 +1457,12 @@ async function generatePrintReadyPdf(f) {
         } else {
             sheet.drawImage(item.obj, { x, y, width: w, height: h });
         }
+    }
+
+    // CASE 0: Word/Office document -> pass original file directly for headless bridge conversion
+    const nameLower = (f.name || '').toLowerCase();
+    if (nameLower.endsWith('.docx') || nameLower.endsWith('.doc') || (f.type && (f.type.includes('word') || f.type.includes('officedocument')))) {
+        return { blob: f.originalFile, pages: f.totalPages, filename: f.name };
     }
 
     // CASE 1: Standard 1-Up un-sliced PDF -> return original file directly!
@@ -1761,6 +1838,9 @@ async function submitOrder(razorpayPaymentId = null) {
     if (filesData.some(f => f.config.layout === '4-up')) addons.push("[GRID:4-UP]");
     if (filesData.some(f => f.isBundle)) addons.push("[COMBINED_BUNDLE]");
     if (filesData.some(f => f.config.sides === 'double')) addons.push("[DOUBLE_SIDED]");
+    if (filesData.some(f => f.config.paperSize === 'legal')) addons.push("[PAPER:LEGAL]");
+    if (filesData.some(f => f.config.paperSize === 'a3')) addons.push("[PAPER:A3]");
+    if (filesData.some(f => (f.config.paperSize || 'a4') === 'a4')) addons.push("[PAPER:A4]");
     
     if (addons.length > 0) {
         notes = addons.join(" ") + (notes ? " - " + notes : "");
@@ -1843,12 +1923,17 @@ async function submitOrder(razorpayPaymentId = null) {
             const storagePath = `${orderId}/${Date.now()}_${finalFilename.replace(/[^a-zA-Z0-9.]/g, '_')}`;
             
             // Storage Upload using Native Fetch
+            const isDocxUpload = finalFilename.toLowerCase().endsWith('.docx') || finalFilename.toLowerCase().endsWith('.doc');
+            const uploadContentType = isDocxUpload 
+                ? (finalFilename.toLowerCase().endsWith('.docx') ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' : 'application/msword')
+                : 'application/pdf';
+
             const uploadRes = await fetch(`${SUPABASE_URL}/storage/v1/object/print-files/${storagePath}`, {
                 method: 'POST',
                 headers: {
                     'apikey': SUPABASE_ANON_KEY,
                     'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
-                    'Content-Type': 'application/pdf'
+                    'Content-Type': uploadContentType
                 },
                 body: finalBlob
             });
@@ -1895,6 +1980,9 @@ async function submitOrder(razorpayPaymentId = null) {
         const otpModal = document.getElementById('otp-modal');
         otpModal.classList.remove('hidden');
         otpModal.classList.add('flex', 'fade-in');
+        
+        // Start live order tracking & rejection reason listener
+        startOrderStatusTracker(orderId);
 
     } catch (e) {
         console.error("Submission Error:", e);
@@ -1902,7 +1990,77 @@ async function submitOrder(razorpayPaymentId = null) {
     }
 }
 
+let orderTrackerTimer = null;
+function startOrderStatusTracker(orderId) {
+    if (orderTrackerTimer) clearInterval(orderTrackerTimer);
+    
+    const badgeEl = document.getElementById('otp-status-badge');
+    const msgEl = document.getElementById('otp-status-message');
+    const alertEl = document.getElementById('otp-rejection-alert');
+    const reasonEl = document.getElementById('otp-rejection-reason');
+    
+    orderTrackerTimer = setInterval(async () => {
+        try {
+            const res = await fetch(`${SUPABASE_URL}/rest/v1/printhub_orders?id=eq.${orderId}&select=status,notes`, {
+                headers: {
+                    'apikey': SUPABASE_ANON_KEY,
+                    'Authorization': `Bearer ${SUPABASE_ANON_KEY}`
+                }
+            });
+            if (!res.ok) return;
+            const rows = await res.json();
+            if (!rows || rows.length === 0) return;
+            
+            const order = rows[0];
+            const status = order.status || 'Pending';
+            const notes = order.notes || '';
+            
+            if (status === 'Printed' || status === 'Completed') {
+                if (badgeEl) {
+                    badgeEl.className = "inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-700 dark:bg-emerald-900/70 dark:text-emerald-300";
+                    badgeEl.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-500"></span> Printed`;
+                }
+                if (msgEl) msgEl.textContent = "Your documents have finished printing! Collect them at the counter.";
+                if (alertEl) alertEl.classList.add('hidden');
+                clearInterval(orderTrackerTimer);
+            } else if (status === 'Cancelled') {
+                if (badgeEl) {
+                    badgeEl.className = "inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-700 dark:bg-rose-900/70 dark:text-rose-300";
+                    badgeEl.innerHTML = `<span class="w-2 h-2 rounded-full bg-rose-500"></span> Cancelled`;
+                }
+                if (msgEl) msgEl.textContent = "This order was cancelled by the shopkeeper.";
+                
+                // Extract rejection reason
+                let reason = "Order cancelled at counter";
+                const match = notes.match(/\[CANCELLED:\s*([^\]]+)\]/i);
+                if (match && match[1]) {
+                    reason = match[1].trim();
+                } else if (notes.startsWith('{')) {
+                    try {
+                        const parsed = JSON.parse(notes);
+                        if (parsed.cancellation_reason) reason = parsed.cancellation_reason;
+                    } catch(e) {}
+                }
+                
+                if (reasonEl) reasonEl.textContent = reason;
+                if (alertEl) alertEl.classList.remove('hidden');
+                if (window.lucide) { try { lucide.createIcons(); } catch(e){} }
+                clearInterval(orderTrackerTimer);
+            } else if (status === 'Spooling' || status === 'Printing') {
+                if (badgeEl) {
+                    badgeEl.className = "inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-700 dark:bg-amber-900/70 dark:text-amber-300";
+                    badgeEl.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span> Printing`;
+                }
+                if (msgEl) msgEl.textContent = "Your document is currently running on the printer hardware.";
+            }
+        } catch(err) {
+            console.warn("Status tracking error:", err);
+        }
+    }, 3000);
+}
+
 function finishOrder() {
+    if (orderTrackerTimer) clearInterval(orderTrackerTimer);
     window.location.reload();
 }
 </script>

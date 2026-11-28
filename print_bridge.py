@@ -1,5 +1,6 @@
 import os
 import sys
+import shutil
 import base64
 import time
 import subprocess
@@ -78,6 +79,225 @@ def ensure_sumatra():
     except: pass
     
     return sumatra_exe
+
+
+def find_libreoffice():
+    """Locate headless LibreOffice executable across Windows, macOS, and Linux."""
+    candidates = [
+        shutil.which("soffice"),
+        shutil.which("soffice.exe"),
+        shutil.which("libreoffice"),
+        os.path.join(os.environ.get("PROGRAMFILES", "C:\\Program Files"), "LibreOffice", "program", "soffice.exe"),
+        os.path.join(os.environ.get("PROGRAMFILES(X86)", "C:\\Program Files (x86)"), "LibreOffice", "program", "soffice.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "LibreOffice", "program", "soffice.exe"),
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+        "/usr/bin/libreoffice",
+        "/usr/local/bin/libreoffice",
+    ]
+    custom_path = os.environ.get("LIBREOFFICE_PATH") or os.environ.get("SOFFICE_PATH")
+    if custom_path:
+        candidates.insert(0, custom_path)
+
+    for p in candidates:
+        if p and os.path.isfile(p):
+            try:
+                if platform.system() != "Windows" and not os.access(p, os.X_OK):
+                    continue
+                return p
+            except Exception:
+                continue
+    return None
+
+
+def convert_doc_to_pdf(input_path):
+    """
+    Headless DOCX/DOC/RTF to PDF converter.
+    Uses LibreOffice headless CLI (PowerCloud engine) with MS Word COM automation fallback.
+    """
+    if not os.path.exists(input_path):
+        return input_path
+
+    lower = input_path.lower()
+    if not (lower.endswith('.docx') or lower.endswith('.doc') or lower.endswith('.rtf') or lower.endswith('.odt')):
+        return input_path
+
+    out_dir = os.path.dirname(os.path.abspath(input_path))
+    stem = os.path.splitext(os.path.basename(input_path))[0]
+    expected_pdf = os.path.join(out_dir, f"{stem}.pdf")
+
+    # 1. Try LibreOffice headless
+    soffice = find_libreoffice()
+    if soffice:
+        try:
+            logger.info(f"Converting Office document {os.path.basename(input_path)} via LibreOffice headless...")
+            cmd = [soffice, "--headless", "--convert-to", "pdf", "--outdir", out_dir, os.path.abspath(input_path)]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+            if proc.returncode == 0 and os.path.exists(expected_pdf):
+                logger.info(f"{Colors.GREEN}[OFFICE CONVERTED]{Colors.RESET} Converted to {os.path.basename(expected_pdf)}")
+                return expected_pdf
+            else:
+                logger.warning(f"LibreOffice conversion exited with code {proc.returncode}: {proc.stderr}")
+        except Exception as e:
+            logger.warning(f"LibreOffice conversion error: {e}")
+
+    # 2. Try Windows MS Word COM Automation
+    if platform.system() == "Windows":
+        try:
+            import win32com.client
+            logger.info(f"Converting Office document {os.path.basename(input_path)} via Word COM automation...")
+            word = win32com.client.Dispatch("Word.Application")
+            word.Visible = False
+            doc = word.Documents.Open(os.path.abspath(input_path))
+            doc.SaveAs(os.path.abspath(expected_pdf), FileFormat=17) # 17 = wdFormatPDF
+            doc.Close()
+            word.Quit()
+            if os.path.exists(expected_pdf):
+                logger.info(f"{Colors.GREEN}[OFFICE CONVERTED]{Colors.RESET} Converted via Word COM to {os.path.basename(expected_pdf)}")
+                return expected_pdf
+        except Exception as com_err:
+            logger.warning(f"Word COM automation failed: {com_err}")
+
+    logger.warning(f"Cannot convert {input_path} to PDF: Neither LibreOffice nor Word COM is available on host.")
+    return input_path
+
+
+def sanitize_monochrome_file(file_path):
+    """
+    True Grayscale Bit-Stripping:
+    Converts image buffers to single-channel 8-bit ('L' mode) to prevent commercial digital
+    copiers (Xerox, Canon, Konica Minolta) from metering black-and-white prints as color click fees.
+    """
+    if not os.path.exists(file_path):
+        return file_path
+
+    lower = file_path.lower()
+    image_exts = ('.png', '.jpg', '.jpeg', '.bmp', '.webp', '.tiff', '.tif')
+    if not lower.endswith(image_exts):
+        return file_path
+
+    try:
+        from PIL import Image
+        with Image.open(file_path) as im:
+            if im.mode in ('L', '1'):
+                return file_path
+            gray = im.convert('L')
+            sanitized_path = os.path.splitext(file_path)[0] + "_mono.png"
+            gray.save(sanitized_path, format="PNG")
+            logger.info(f"{Colors.GREEN}[GRAYSCALE BIT-STRIPPED]{Colors.RESET} Converted {os.path.basename(file_path)} to single-channel L-mode (Eliminated color click fee).")
+            return sanitized_path
+    except Exception as e:
+        logger.warning(f"Failed to strip color channels from {file_path}: {e}")
+        return file_path
+
+
+def generate_counter_poster_html(shop_id, shop_name="PRINTHUB XEROX STATION", rates=None):
+    """
+    Auto-Generates an A4 Printable Counter Poster HTML/SVG template (PowerCloud _gen_poster protocol).
+    Renders shop branding, rates, QR code, and zero-trace privacy guarantees ready to print.
+    """
+    rates = rates or {"bw": 2.0, "bw_double": 1.5, "color": 10.0}
+    storefront_url = f"https://printhub-hybrid-pi.vercel.app/?shop={shop_id}"
+    qr_img_url = f"https://api.qrserver.com/v1/create-qr-code/?size=400x400&data={urllib.parse.quote(storefront_url)}"
+    
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>PrintHub A4 Counter Poster - {shop_name}</title>
+    <style>
+        @page {{ size: A4 portrait; margin: 0; }}
+        * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }}
+        body {{ background: #f8fafc; color: #0f172a; width: 210mm; min-height: 297mm; margin: 0 auto; padding: 18mm 16mm; }}
+        .poster {{ background: #ffffff; border: 4px solid #1e293b; border-radius: 28px; padding: 24px; text-align: center; box-shadow: 0 10px 25px rgba(0,0,0,0.08); min-height: 260mm; display: flex; flex-direction: column; justify-content: space-between; }}
+        .header {{ border-bottom: 3px solid #e2e8f0; padding-bottom: 16px; margin-bottom: 16px; }}
+        .badge {{ display: inline-block; background: #2563eb; color: #ffffff; font-weight: 800; font-size: 13px; padding: 6px 16px; border-radius: 9999px; text-transform: uppercase; letter-spacing: 1.5px; margin-bottom: 10px; }}
+        .shop-name {{ font-size: 34px; font-weight: 900; color: #0f172a; text-transform: uppercase; margin-bottom: 4px; }}
+        .headline {{ font-size: 24px; font-weight: 800; color: #1e40af; margin-top: 8px; }}
+        .subhead {{ font-size: 14px; color: #64748b; font-weight: 600; margin-top: 4px; }}
+        .qr-section {{ margin: 18px 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }}
+        .qr-box {{ background: #f1f5f9; padding: 16px; border-radius: 20px; display: inline-block; margin: 0 auto; border: 3px solid #cbd5e1; }}
+        .qr-img {{ width: 220px; height: 220px; display: block; }}
+        .scan-instruction {{ font-size: 16px; font-weight: 800; color: #0f172a; margin-top: 10px; }}
+        .steps {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 16px 0; text-align: center; }}
+        .step-card {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 14px; padding: 12px 8px; }}
+        .step-num {{ width: 28px; height: 28px; background: #2563eb; color: #fff; font-weight: 900; border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 6px auto; font-size: 13px; }}
+        .step-text {{ font-size: 12px; font-weight: 700; color: #334155; line-height: 1.3; }}
+        .rates-table {{ width: 100%; border-collapse: collapse; margin: 14px 0; border: 2px solid #e2e8f0; border-radius: 14px; overflow: hidden; }}
+        .rates-table th {{ background: #0f172a; color: #fff; padding: 10px; font-size: 13px; font-weight: 800; text-transform: uppercase; }}
+        .rates-table td {{ padding: 10px; font-size: 14px; font-weight: 700; border-top: 1px solid #e2e8f0; text-align: center; }}
+        .rates-table tr:nth-child(even) {{ background: #f8fafc; }}
+        .footer {{ border-top: 2px dashed #cbd5e1; padding-top: 14px; margin-top: 10px; font-size: 12px; font-weight: 700; color: #059669; text-transform: uppercase; letter-spacing: 0.5px; }}
+        @media print {{
+            body {{ padding: 0; background: #fff; width: 100%; }}
+            .poster {{ border: 3px solid #000; box-shadow: none; min-height: 290mm; }}
+            .no-print {{ display: none !important; }}
+        }}
+    </style>
+</head>
+<body>
+    <div class="poster">
+        <div class="header">
+            <span class="badge">Wireless Self-Service Print Station</span>
+            <h1 class="shop-name">{shop_name}</h1>
+            <div class="headline">SCAN &bull; UPLOAD &bull; GET PRINTS IN 10s</div>
+            <div class="subhead">No WhatsApp Forwarding &bull; No Pen Drives &bull; 100% Virus-Free & Safe</div>
+        </div>
+
+        <div class="qr-section">
+            <div class="qr-box">
+                <img class="qr-img" src="{qr_img_url}" alt="PrintHub QR Code" />
+            </div>
+            <div class="scan-instruction">Open Phone Camera or Google Lens to Upload Files</div>
+        </div>
+
+        <div class="steps">
+            <div class="step-card">
+                <div class="step-num">1</div>
+                <div class="step-text">Scan QR & Choose Documents / Photos</div>
+            </div>
+            <div class="step-card">
+                <div class="step-num">2</div>
+                <div class="step-text">Select B&W or Color & Single / Double-Sided</div>
+            </div>
+            <div class="step-card">
+                <div class="step-num">3</div>
+                <div class="step-text">Show 4-Digit PIN At Counter to Collect Prints</div>
+            </div>
+        </div>
+
+        <table class="rates-table">
+            <thead>
+                <tr>
+                    <th>Print Mode</th>
+                    <th>Single-Sided</th>
+                    <th>Double-Sided (Duplex)</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><strong>B&W Standard (A4)</strong></td>
+                    <td>&#8377;{rates.get('bw', 2.0):.2f} / page</td>
+                    <td>&#8377;{rates.get('bw_double', 1.5):.2f} / sheet</td>
+                </tr>
+                <tr>
+                    <td><strong>Color Laser (A4)</strong></td>
+                    <td>&#8377;{rates.get('color', 10.0):.2f} / page</td>
+                    <td>Special High-Res Finish</td>
+                </tr>
+                <tr>
+                    <td><strong>Legal & A3 Engineering</strong></td>
+                    <td colspan="2">Court Documents & Drawing Prints Supported</td>
+                </tr>
+            </tbody>
+        </table>
+
+        <div class="footer">
+            Zero-Trace Privacy &bull; Files Are Encrypted & Auto-Deleted Instantly After Spooling
+        </div>
+    </div>
+</body>
+</html>"""
+    return html
 
 
 def get_printers():
@@ -1037,6 +1257,16 @@ def download_order_files_for_queue(order_id):
                     except: pass
                 raise dl_net_err
 
+        # Headless Office Document Conversion (.docx, .doc, .rtf)
+        if raw_basename.lower().endswith(('.docx', '.doc', '.rtf', '.odt')):
+            try:
+                conv_pdf = convert_doc_to_pdf(local_filename)
+                if conv_pdf and conv_pdf != local_filename and os.path.exists(conv_pdf):
+                    local_filename = conv_pdf
+                    raw_basename = os.path.basename(conv_pdf)
+            except Exception as conv_err:
+                logger.warning(f"Failed to auto-convert Office doc {raw_basename}: {conv_err}")
+
         downloaded_records.append({
             "id": file_id,
             "storage_path": storage_path,
@@ -1095,9 +1325,24 @@ def spool_local_order(order_row, files_data):
         print("")
 
         abs_path = os.path.abspath(local_path)
+
+        # Fallback office conversion safeguard
+        if abs_path.lower().endswith(('.docx', '.doc', '.rtf', '.odt')):
+            try:
+                conv_pdf = convert_doc_to_pdf(abs_path)
+                if conv_pdf and os.path.exists(conv_pdf):
+                    abs_path = os.path.abspath(conv_pdf)
+                    fname = os.path.basename(conv_pdf)
+            except Exception as c_err:
+                logger.warning(f"Office conversion fallback error: {c_err}")
+
         if print_mode == 'auto' and sumatra_exe:
             color_flag = "color" if is_color else "monochrome"
             target_printer = color_target if is_color else bw_target
+
+            # True Grayscale Bit-Stripping: Strip color channels to single-channel L-mode
+            if not is_color:
+                abs_path = sanitize_monochrome_file(abs_path)
             
             cmd_args = [sumatra_exe, "-silent"]
             if target_printer and target_printer != "Default Printer":
@@ -1107,10 +1352,17 @@ def spool_local_order(order_row, files_data):
                 cmd_args.extend(["-print-to-default"])
                 logger.info(f"{Colors.GREEN}Routing to Default Windows Printer{Colors.RESET}")
             
-            # Enforce page range and duplex if requested
+            # Enforce page range, duplex, and paper size if requested
             settings_parts = [f"{copies}x", color_flag]
             if "[DOUBLE_SIDED]" in notes_raw:
                 settings_parts.append("duplex")
+
+            if "[PAPER:LEGAL]" in notes_raw:
+                settings_parts.append("paper=legal")
+            elif "[PAPER:A3]" in notes_raw:
+                settings_parts.append("paper=a3")
+            elif "[PAPER:A4]" in notes_raw:
+                settings_parts.append("paper=a4")
 
             page_range = f_rec.get('page_range')
             if page_range and isinstance(page_range, str) and page_range.strip() and page_range.strip().lower() != 'all':
@@ -1812,6 +2064,17 @@ class ConfigHandler(BaseHTTPRequestHandler):
             self.end_headers()
             payload = get_api_status_payload()
             self.wfile.write(json.dumps(payload).encode('utf-8'))
+            return
+
+        if self.path == '/api/poster' or self.path.startswith('/api/poster?'):
+            self.send_response(200)
+            self.send_header('Content-type', 'text/html; charset=utf-8')
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.end_headers()
+            shop_id = os.environ.get("SHOP_ID", "default")
+            shop_name = os.environ.get("SHOP_NAME", "PRINTHUB COUNTER")
+            poster_html = generate_counter_poster_html(shop_id, shop_name)
+            self.wfile.write(poster_html.encode('utf-8'))
             return
 
         # Default route: Serve Modern Management Console GUI
