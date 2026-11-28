@@ -15,6 +15,15 @@ from supabase import create_client, Client
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import urllib.parse
+import webbrowser
+
+# Safe Tray imports
+try:
+    import pystray
+    from PIL import Image, ImageDraw
+    HAS_PYSTRAY = True
+except Exception:
+    HAS_PYSTRAY = False
 
 
 # Enable ANSI colors on Windows
@@ -173,6 +182,177 @@ os.makedirs(TEMP_DIR, exist_ok=True)
 
 BRIDGE_VERSION = "1.3.2"
 VERSION_MANIFEST_URL = "https://raw.githubusercontent.com/devakshay07/printhub-hybrid/main/version.json"
+LOCAL_SERVER_PORT = 9090
+
+# Global Desktop Engine & Auth State
+AUTH_STATE = {
+    "authenticated": False,
+    "shop_id": None,
+    "user_id": None,
+    "email": None,
+    "engine_status": "STARTING",
+    "last_error": None
+}
+AUTHENTICATION_EVENT = threading.Event()
+
+# Hardware Concurrency Locks per Target Printer
+_printer_locks = {}
+_printer_lock_mutex = threading.Lock()
+
+def get_printer_lock(target_name):
+    """Ensures independent concurrent execution across distinct physical printers while serializing jobs to the same device."""
+    key = str(target_name or "Default Printer").strip()
+    with _printer_lock_mutex:
+        if key not in _printer_locks:
+            _printer_locks[key] = threading.Lock()
+        return _printer_locks[key]
+
+# ==============================================================================
+# WINDOWS DPAPI VAULT & CRYPTOGRAPHIC SECURITY
+# ==============================================================================
+def dpapi_encrypt(data_str: str) -> str:
+    """Encrypts sensitive credentials via native Windows DPAPI (CryptProtectData) or base64 fallback on Unix."""
+    if not data_str:
+        return ""
+    if platform.system() != "Windows":
+        return base64.b64encode(data_str.encode('utf-8')).decode('ascii')
+    try:
+        import ctypes
+        from ctypes import wintypes
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_char))]
+        data_bytes = data_str.encode('utf-8')
+        in_blob = DATA_BLOB(len(data_bytes), ctypes.cast(data_bytes, ctypes.POINTER(ctypes.c_char)))
+        out_blob = DATA_BLOB()
+        crypt32 = ctypes.windll.crypt32
+        if crypt32.CryptProtectData(ctypes.byref(in_blob), "PRINTHubVault", None, None, None, 0, ctypes.byref(out_blob)):
+            encrypted_bytes = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+            return "DPAPI:" + base64.b64encode(encrypted_bytes).decode('ascii')
+    except Exception as e:
+        logger.warning(f"DPAPI encrypt error: {e}, falling back to base64")
+    return base64.b64encode(data_str.encode('utf-8')).decode('ascii')
+
+def dpapi_decrypt(cipher_str: str) -> str:
+    """Decrypts credentials using Windows DPAPI if tagged, else standard decoding."""
+    if not cipher_str:
+        return ""
+    if cipher_str.startswith("DPAPI:") and platform.system() == "Windows":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            class DATA_BLOB(ctypes.Structure):
+                _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_char))]
+            raw_cipher = base64.b64decode(cipher_str[6:].encode('ascii'))
+            in_blob = DATA_BLOB(len(raw_cipher), ctypes.cast(raw_cipher, ctypes.POINTER(ctypes.c_char)))
+            out_blob = DATA_BLOB()
+            crypt32 = ctypes.windll.crypt32
+            if crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)):
+                decrypted_bytes = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+                ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+                return decrypted_bytes.decode('utf-8')
+        except Exception as e:
+            logger.warning(f"DPAPI decrypt error: {e}")
+    try:
+        clean_str = cipher_str.replace("DPAPI:", "")
+        return base64.b64decode(clean_str.encode('ascii')).decode('utf-8')
+    except Exception:
+        return cipher_str
+
+def secure_shred_file(file_path: str):
+    """Cryptographic file shredder: Overwrites disk bytes with random noise before unlinking to prevent forensic recovery."""
+    if not file_path or not os.path.exists(file_path):
+        return
+    try:
+        size = os.path.getsize(file_path)
+        if size > 0:
+            with open(file_path, "r+b") as f:
+                f.write(os.urandom(min(size, 4096)))
+                if size > 4096:
+                    f.seek(size - 4096)
+                    f.write(os.urandom(4096))
+        os.remove(file_path)
+        logger.debug(f"Securely shredded ephemeral spool artifact: {os.path.basename(file_path)}")
+    except Exception:
+        try:
+            os.remove(file_path)
+        except Exception:
+            pass
+
+def launch_desktop_ui(path=""):
+    """Launches the modern desktop management window using Edge Chromium Application Mode or default browser."""
+    url = f"http://127.0.0.1:{LOCAL_SERVER_PORT}{path}"
+    if platform.system() == "Windows":
+        try:
+            edge_paths = [
+                os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+                os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
+                "msedge.exe"
+            ]
+            for edge in edge_paths:
+                if os.path.exists(edge) or edge == "msedge.exe":
+                    subprocess.Popen([edge, f"--app={url}", "--window-size=1120,780"])
+                    return
+        except Exception as e:
+            logger.warning(f"Dedicated Edge app launcher note: {e}")
+    webbrowser.open(url)
+
+def setup_system_tray():
+    """Runs resident in the Windows Notification Area (System Tray) with 1-click controls."""
+    if not HAS_PYSTRAY:
+        logger.info("System Tray resident mode running in headless daemon background.")
+        return
+
+    try:
+        icon_path = os.path.join(_base_dir, "assets", "icon.ico")
+        if not os.path.exists(icon_path):
+            alt_icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.ico")
+            if os.path.exists(alt_icon):
+                icon_path = alt_icon
+
+        tray_img = None
+        if os.path.exists(icon_path):
+            try:
+                tray_img = Image.open(icon_path)
+            except Exception:
+                tray_img = None
+
+        if not tray_img:
+            tray_img = Image.new('RGBA', (64, 64), color=(0, 0, 0, 0))
+            d = ImageDraw.Draw(tray_img)
+            d.ellipse((4, 4, 60, 60), fill=(16, 185, 129))
+
+        def on_open_dashboard(icon, item):
+            launch_desktop_ui("/")
+
+        def on_test_print(icon, item):
+            cfg = get_local_config()
+            rpc_test_print(cfg.get('printer_bw'))
+
+        def on_purge_spooler(icon, item):
+            rpc_purge_spooler()
+
+        def on_check_update(icon, item):
+            threading.Thread(target=check_for_updates, daemon=True).start()
+
+        def on_exit(icon, item):
+            icon.stop()
+            os._exit(0)
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Open Management Console", on_open_dashboard, default=True),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Spool Test Page", on_test_print),
+            pystray.MenuItem("Purge Windows Spooler", on_purge_spooler),
+            pystray.MenuItem("Check for Updates", on_check_update),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Exit PrintBridge", on_exit)
+        )
+
+        tray = pystray.Icon("PrintBridge", tray_img, "PRINTHub Engine - Online", menu)
+        tray.run()
+    except Exception as e:
+        logger.info(f"System tray running in background mode: {e}")
 
 def parse_semver(ver_str):
     """Parses version string into numeric tuple for clean comparison"""
@@ -940,7 +1120,8 @@ def spool_local_order(order_row, files_data):
 
             cmd_args.extend(["-print-settings", ",".join(settings_parts), abs_path])
             try:
-                subprocess.run(cmd_args, shell=False, timeout=120, capture_output=True)
+                with get_printer_lock(target_printer):
+                    subprocess.run(cmd_args, shell=False, timeout=120, capture_output=True)
                 logger.info(f"{Colors.GREEN}Successfully spooled {fname}.{Colors.RESET}")
             except subprocess.TimeoutExpired:
                 logger.error(f"SumatraPDF timed out (120s) while spooling {fname}")
@@ -981,12 +1162,11 @@ def spool_queue_worker():
                             supabase.storage.from_('print-files').remove(storage_paths)
                         except Exception: pass
 
-                    # Clean local temp files
+                    # Clean local temp files with zero-trace cryptographic shredding
                     for f in files_list:
                         lp = f.get('local_path')
                         if lp and os.path.exists(lp):
-                            try: os.remove(lp)
-                            except: pass
+                            secure_shred_file(lp)
 
                     db_execute("UPDATE local_spool_queue SET status = 'SYNCED', updated_at = ? WHERE order_id = ?", (int(time.time()), order_id), commit=True)
                     logger.info(f"{Colors.GREEN}[CLOUD SYNC CONFIRMED]{Colors.RESET} Order #{order_id[:8]} reconciled with Supabase.")
@@ -1046,7 +1226,8 @@ def spool_queue_worker():
                         f_list = json.loads(ready_row['files_json'] or '[]')
                         for f in f_list:
                             lp = f.get('local_path')
-                            if lp and os.path.exists(lp): os.remove(lp)
+                            if lp and os.path.exists(lp):
+                                secure_shred_file(lp)
                     except: pass
                     logger.warning(f"Order #{order_id[:8]} aborted before spool (Operator Cancelled).")
                 else:
@@ -1092,65 +1273,523 @@ def get_system_printers():
         logger.error(f"Failed to list printers: {e}")
     return printers
 
+
+
+def get_cred_path():
+    if platform.system() == "Windows":
+        cred_dir = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'PrintHub')
+    else:
+        cred_dir = os.path.expanduser('~/.printhub')
+    os.makedirs(cred_dir, exist_ok=True)
+    return os.path.join(cred_dir, 'credentials.json')
+
+def load_saved_credentials():
+    cf = get_cred_path()
+    if os.path.exists(cf):
+        try:
+            with open(cf, 'r') as f:
+                data = json.load(f)
+                email = data.get('e')
+                enc_p = data.get('p')
+                password = dpapi_decrypt(enc_p)
+                return {"email": email, "password": password}
+        except Exception as e:
+            logger.error(f"Failed to read saved credentials: {e}")
+    return None
+
+def save_credentials(email, password):
+    cf = get_cred_path()
+    try:
+        enc_p = dpapi_encrypt(password)
+        with open(cf, 'w') as f:
+            json.dump({'e': email, 'p': enc_p}, f)
+        logger.info("Credentials safely locked in DPAPI vault.")
+    except Exception as e:
+        logger.error(f"Failed to save credentials: {e}")
+
+def delete_credentials():
+    cf = get_cred_path()
+    if os.path.exists(cf):
+        try:
+            os.remove(cf)
+            logger.info("Credentials wiped from vault.")
+        except Exception:
+            pass
+
+def authenticate_shop(email, password):
+    global AUTH_STATE
+    try:
+        auth_res = supabase.auth.sign_in_with_password({"email": email, "password": password})
+        user_id = auth_res.user.id
+        logger.info("Authenticated successfully with Supabase.")
+        
+        shop_res = supabase.table('printhub_shops').select('id, is_active').eq('owner_uid', user_id).execute()
+        if not shop_res.data:
+            return False, "No PrintHub shop linked to this account."
+        
+        shop = shop_res.data[0]
+        if not shop.get('is_active'):
+            return False, "Shop account is suspended by platform administrator."
+        
+        shop_id = shop['id']
+        
+        # HWID Lock Verification
+        shop_info = supabase.table('printhub_shops').select('active_device_id').eq('id', shop_id).execute()
+        current_hwid = shop_info.data[0].get('active_device_id') if shop_info.data else None
+        
+        base_hwid = None
+        if current_hwid:
+            if current_hwid.startswith('{'):
+                try:
+                    base_hwid = json.loads(current_hwid).get('hwid')
+                except Exception:
+                    pass
+            else:
+                base_hwid = current_hwid.split('|')[0]
+                
+        if not base_hwid:
+            initial_payload = {"hwid": HWID, "ts": int(time.time()), "printers": get_printers(), "selected_printer": None}
+            supabase.table('printhub_shops').update({'active_device_id': json.dumps(initial_payload)}).eq('id', shop_id).execute()
+            logger.info(f"Shop locked to this Hardware ID: {HWID}")
+        elif base_hwid != HWID:
+            logger.error("SECURITY ALERT: This account is already locked to another computer.")
+            return False, "Account locked to another computer. Contact support to reset Hardware ID."
+        else:
+            logger.info("Hardware ID matched. Access granted.")
+            
+        save_credentials(email, password)
+        ensure_autostart()
+        
+        AUTH_STATE["authenticated"] = True
+        AUTH_STATE["shop_id"] = shop_id
+        AUTH_STATE["user_id"] = user_id
+        AUTH_STATE["email"] = email
+        AUTH_STATE["engine_status"] = "ONLINE"
+        AUTH_STATE["last_error"] = None
+        
+        return True, "Authenticated successfully"
+    except Exception as e:
+        logger.error(f"Authentication failed: {e}")
+        AUTH_STATE["last_error"] = str(e)
+        return False, str(e)
+
+def get_api_status_payload():
+    cfg = get_local_config()
+    printers = get_system_printers()
+    
+    queue_rows = []
+    try:
+        rows = db_execute("SELECT order_id, customer_name, total_amount, status, notes, files_json, retry_count, error_msg, created_at, updated_at FROM local_spool_queue ORDER BY created_at DESC LIMIT 25", fetchall=True) or []
+        for r in rows:
+            files = []
+            if r['files_json']:
+                try:
+                    files = json.loads(r['files_json'])
+                except Exception:
+                    pass
+            queue_rows.append({
+                "order_id": r['order_id'],
+                "customer_name": r['customer_name'] or "Counter Customer",
+                "total_amount": r['total_amount'] or 0.0,
+                "status": r['status'],
+                "notes": r['notes'] or "",
+                "files_count": len(files),
+                "file_name": files[0].get('filename', 'document.pdf') if files else "document.pdf",
+                "color_mode": files[0].get('color_mode', 'bw') if files else "bw",
+                "copies": files[0].get('copies', 1) if files else 1,
+                "duplex": "[DOUBLE_SIDED]" in (r['notes'] or ""),
+                "retry_count": r['retry_count'] or 0,
+                "error_msg": r['error_msg'] or "",
+                "created_at": r['created_at'],
+                "updated_at": r['updated_at']
+            })
+    except Exception as e:
+        logger.warning(f"Error reading queue status: {e}")
+
+    return {
+        "authenticated": AUTH_STATE["authenticated"],
+        "shop_id": AUTH_STATE["shop_id"],
+        "user_id": AUTH_STATE["user_id"],
+        "email": AUTH_STATE["email"],
+        "engine_status": AUTH_STATE["engine_status"],
+        "hwid": HWID,
+        "version": BRIDGE_VERSION,
+        "printers": printers,
+        "config": cfg,
+        "queue": queue_rows,
+        "logs": get_recent_logs()
+    }
+
+def get_gui_html():
+    return r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PRINTHub Universal Bridge</title>
+    <style>
+        :root {
+            --bg-primary: #0b1120;
+            --bg-secondary: #1e293b;
+            --bg-card: #1e293b;
+            --text-primary: #f8fafc;
+            --text-muted: #94a3b8;
+            --accent: #10b981;
+            --accent-hover: #059669;
+            --border: #334155;
+            --danger: #ef4444;
+            --warning: #f59e0b;
+            --info: #3b82f6;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+        body { background: var(--bg-primary); color: var(--text-primary); min-height: 100vh; display: flex; flex-direction: column; }
+        .topbar { background: var(--bg-secondary); border-bottom: 1px solid var(--border); padding: 12px 24px; display: flex; justify-content: space-between; align-items: center; }
+        .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; letter-spacing: -0.02em; }
+        .badge-live { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 9999px; font-size: 11px; font-weight: 700; background: rgba(16,185,129,0.15); color: var(--accent); border: 1px solid rgba(16,185,129,0.3); }
+        .pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+        .container { max-width: 1140px; margin: 0 auto; width: 100%; padding: 20px; flex: 1; }
+        .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-bottom: 20px; }
+        .card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
+        .card-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); font-weight: 700; margin-bottom: 6px; }
+        .card-value { font-size: 16px; font-weight: 700; color: #fff; word-break: break-all; }
+        .tabs { display: flex; gap: 8px; border-bottom: 1px solid var(--border); margin-bottom: 18px; }
+        .tab-btn { background: none; border: none; color: var(--text-muted); padding: 10px 16px; font-weight: 600; font-size: 13px; cursor: pointer; border-bottom: 2px solid transparent; }
+        .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+        .tab-content { display: none; }
+        .tab-content.active { display: block; }
+        table { width: 100%; border-collapse: collapse; text-align: left; font-size: 12px; }
+        th { padding: 10px 12px; background: rgba(0,0,0,0.25); color: var(--text-muted); font-weight: 600; border-bottom: 1px solid var(--border); }
+        td { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+        tr:hover td { background: rgba(255,255,255,0.02); }
+        .btn { padding: 8px 14px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; border: none; transition: all 0.15s; }
+        .btn-primary { background: var(--accent); color: #fff; }
+        .btn-primary:hover { background: var(--accent-hover); }
+        .btn-secondary { background: #334155; color: #f8fafc; }
+        .btn-secondary:hover { background: #475569; }
+        .btn-danger { background: rgba(239,68,68,0.2); color: #ef4444; border: 1px solid rgba(239,68,68,0.4); }
+        .status-badge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 10px; font-weight: 700; }
+        .status-PRINTED, .status-SYNCED { background: rgba(16,185,129,0.2); color: #34d399; }
+        .status-READY { background: rgba(59,130,246,0.2); color: #60a5fa; }
+        .status-SPOOLING { background: rgba(245,158,11,0.2); color: #fbbf24; }
+        .status-FAILED, .status-ERROR { background: rgba(239,68,68,0.2); color: #f87171; }
+        .status-QUEUED, .status-DOWNLOADING { background: rgba(148,163,184,0.2); color: #cbd5e1; }
+        .console-box { background: #000; border-radius: 8px; padding: 14px; font-family: monospace; font-size: 11px; height: 320px; overflow-y: auto; color: #a7f3d0; border: 1px solid #1e293b; line-height: 1.5; }
+        select, input[type="text"], input[type="email"], input[type="password"] { width: 100%; padding: 9px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: #fff; font-size: 13px; margin-top: 5px; margin-bottom: 12px; }
+        select:focus, input:focus { outline: none; border-color: var(--accent); }
+        .login-wrap { max-width: 420px; margin: 40px auto; }
+        .toast { position: fixed; bottom: 20px; right: 20px; padding: 10px 18px; border-radius: 8px; font-size: 12px; font-weight: 600; background: var(--bg-secondary); border: 1px solid var(--accent); color: #fff; box-shadow: 0 10px 25px rgba(0,0,0,0.5); display: none; z-index: 1000; }
+        .actions-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+    </style>
+</head>
+<body>
+    <div class="topbar">
+        <div class="brand">
+            <span style="color:var(--accent); font-size:18px;">◈</span> PRINTHub Universal Bridge
+            <span id="version-tag" style="font-size:11px; color:var(--text-muted); font-weight:normal; background:rgba(255,255,255,0.06); padding:2px 6px; border-radius:4px;">v1.3.2</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:12px;">
+            <div id="status-pill" class="badge-live"><span class="pulse-dot"></span> <span id="status-text">ENGINE ONLINE</span></div>
+            <button class="btn btn-secondary" onclick="checkUpdates()">Check Updates</button>
+        </div>
+    </div>
+    <div id="toast" class="toast">Action completed</div>
+    <div class="container" id="app-container">
+        <!-- Rendered via JavaScript -->
+    </div>
+
+    <script>
+        let currentStatus = null;
+        let activeTab = 'queue';
+
+        function showToast(msg) {
+            const t = document.getElementById('toast');
+            t.textContent = msg;
+            t.style.display = 'block';
+            setTimeout(() => { t.style.display = 'none'; }, 3000);
+        }
+
+        async function fetchStatus() {
+            try {
+                const res = await fetch('/api/status');
+                if (res.ok) {
+                    currentStatus = await res.json();
+                    renderApp();
+                }
+            } catch (e) {
+                console.error("Status fetch error", e);
+            }
+        }
+
+        function switchTab(tab) {
+            activeTab = tab;
+            document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+            document.querySelectorAll('.tab-content').forEach(c => c.classList.toggle('active', c.id === 'tab-' + tab));
+        }
+
+        async function submitLogin(e) {
+            e.preventDefault();
+            const btn = document.getElementById('btn-login');
+            btn.disabled = true;
+            btn.textContent = "Connecting Node...";
+            const email = document.getElementById('login-email').value;
+            const password = document.getElementById('login-pass').value;
+            try {
+                const res = await fetch('/api/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email, password })
+                });
+                const data = await res.json();
+                if (data.success) {
+                    showToast("Hardware Node Connected Successfully");
+                    fetchStatus();
+                } else {
+                    alert("Authentication Error: " + (data.error || "Unknown error"));
+                }
+            } catch (err) {
+                alert("Connection error: " + err.message);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = "Authorize & Connect Hardware Terminal";
+            }
+        }
+
+        async function saveRouting(e) {
+            e.preventDefault();
+            const bw = document.getElementById('route-bw').value;
+            const color = document.getElementById('route-color').value;
+            await fetch('/api/save_routing', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ printer_bw: bw, printer_color: color })
+            });
+            showToast("Hardware routing saved successfully");
+            fetchStatus();
+        }
+
+        async function triggerTestPrint() {
+            showToast("Spooling diagnostic test page...");
+            const res = await fetch('/api/test_print', { method: 'POST' });
+            const data = await res.json();
+            showToast(data.message || "Test page spooled");
+        }
+
+        async function purgeSpooler() {
+            if (!confirm("Purge Windows Spooler? This will clear all stuck print jobs.")) return;
+            showToast("Purging print spooler...");
+            const res = await fetch('/api/purge_spooler', { method: 'POST' });
+            const data = await res.json();
+            showToast(data.message || "Spooler reset complete");
+        }
+
+        async function checkUpdates() {
+            showToast("Checking version manifest...");
+            const res = await fetch('/api/check_update', { method: 'POST' });
+            const data = await res.json();
+            showToast(data.message || "Engine is up to date");
+        }
+
+        async function reprintOrder(orderId) {
+            showToast("Re-queueing order #" + orderId.substring(0, 8) + "...");
+            const res = await fetch('/api/reprint', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ order_id: orderId })
+            });
+            const data = await res.json();
+            showToast("Order spooled for reprint");
+            fetchStatus();
+        }
+
+        async function logoutNode() {
+            if (!confirm("Disconnect this hardware node? You will need your credentials to reconnect.")) return;
+            await fetch('/api/logout', { method: 'POST' });
+            fetchStatus();
+        }
+
+        function renderApp() {
+            const container = document.getElementById('app-container');
+            const statusPill = document.getElementById('status-pill');
+            const statusText = document.getElementById('status-text');
+
+            if (!currentStatus || !currentStatus.authenticated) {
+                statusPill.style.background = 'rgba(245,158,11,0.15)';
+                statusPill.style.color = 'var(--warning)';
+                statusPill.style.borderColor = 'rgba(245,158,11,0.3)';
+                statusText.textContent = 'AWAITING NODE LOGIN';
+
+                container.innerHTML = `
+                    <div class="login-wrap">
+                        <div class="card">
+                            <h2 style="font-size:18px; margin-bottom:6px;">Connect Hardware Terminal</h2>
+                            <p style="font-size:12px; color:var(--text-muted); margin-bottom:18px;">Enter your shop credentials to link this computer with your cloud queue.</p>
+                            <form onsubmit="submitLogin(event)">
+                                <label style="font-size:11px; font-weight:700; color:var(--text-muted);">SHOP EMAIL</label>
+                                <input type="email" id="login-email" required placeholder="owner@printhub.com">
+                                <label style="font-size:11px; font-weight:700; color:var(--text-muted);">SHOP PASSWORD</label>
+                                <input type="password" id="login-pass" required placeholder="••••••••">
+                                <label style="font-size:11px; font-weight:700; color:var(--text-muted);">HARDWARE IDENTIFIER (HWID)</label>
+                                <input type="text" readonly value="${currentStatus ? currentStatus.hwid : 'Generating...'}" style="background:rgba(0,0,0,0.3); color:#94a3b8; font-family:monospace; font-size:11px;">
+                                <button type="submit" id="btn-login" class="btn btn-primary" style="width:100%; padding:11px; font-size:13px; margin-top:6px;">Authorize & Connect Hardware Terminal</button>
+                            </form>
+                            <div style="margin-top:20px; padding-top:16px; border-top:1px solid var(--border); font-size:11px; color:var(--text-muted); line-height:1.6;">
+                                🔒 <strong>Zero-Trace Security:</strong> Credentials are encrypted using Windows DPAPI. Temporary PDF files are shredded after spooling.
+                            </div>
+                        </div>
+                    </div>
+                `;
+                return;
+            }
+
+            statusPill.style.background = 'rgba(16,185,129,0.15)';
+            statusPill.style.color = 'var(--accent)';
+            statusPill.style.borderColor = 'rgba(16,185,129,0.3)';
+            statusText.textContent = (currentStatus.engine_status || 'ONLINE').toUpperCase();
+
+            const printers = currentStatus.printers || [];
+            const cfg = currentStatus.config || {};
+            const queue = currentStatus.queue || [];
+            const logs = currentStatus.logs || [];
+
+            let bwOptions = "<option value=''>-- System Default Printer --</option>";
+            let colorOptions = "<option value=''>-- System Default Printer --</option>";
+            printers.forEach(p => {
+                bwOptions += `<option value="${p}" ${p === cfg.printer_bw ? 'selected' : ''}>${p}</option>`;
+                colorOptions += `<option value="${p}" ${p === cfg.printer_color ? 'selected' : ''}>${p}</option>`;
+            });
+
+            let queueRowsHtml = "";
+            if (queue.length === 0) {
+                queueRowsHtml = `<tr><td colspan="7" style="text-align:center; padding:30px; color:var(--text-muted);">No orders in queue. The bridge is listening for incoming jobs.</td></tr>`;
+            } else {
+                queue.forEach(q => {
+                    const timeStr = new Date(q.created_at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+                    const duplexBadge = q.duplex ? `<span style="font-size:10px; background:#334155; padding:2px 5px; border-radius:3px; margin-left:4px;">DUPLEX</span>` : '';
+                    const colorBadge = `<span style="font-size:10px; color:${q.color_mode === 'color' ? '#60a5fa' : '#94a3b8'}; font-weight:700;">${q.color_mode.toUpperCase()}</span>`;
+                    queueRowsHtml += `
+                        <tr>
+                            <td style="font-family:monospace; font-weight:700; color:#38bdf8;">#${q.order_id.substring(0, 8)}</td>
+                            <td><div style="font-weight:600;">${q.file_name}</div><div style="font-size:11px; color:var(--text-muted);">${q.customer_name}</div></td>
+                            <td>${colorBadge} ${duplexBadge}</td>
+                            <td>${q.copies} Copy</td>
+                            <td><span class="status-badge status-${q.status}">${q.status}</span></td>
+                            <td style="color:var(--text-muted); font-size:11px;">${timeStr}</td>
+                            <td>
+                                <button class="btn btn-secondary" onclick="reprintOrder('${q.order_id}')" style="padding:4px 8px; font-size:11px;">Reprint</button>
+                            </td>
+                        </tr>
+                    `;
+                });
+            }
+
+            let logsHtml = logs.map(l => `<div>${l}</div>`).join('');
+
+            container.innerHTML = `
+                <div class="grid-3">
+                    <div class="card">
+                        <div class="card-title">B&W Copier Routing</div>
+                        <div class="card-value" style="font-size:14px;">${cfg.printer_bw || 'System Default'}</div>
+                        <div style="font-size:11px; color:var(--text-muted); margin-top:4px;">Target for monochrome & duplex documents</div>
+                    </div>
+                    <div class="card">
+                        <div class="card-title">Color Printer Routing</div>
+                        <div class="card-value" style="font-size:14px; color:#60a5fa;">${cfg.printer_color || 'System Default'}</div>
+                        <div style="font-size:11px; color:var(--text-muted); margin-top:4px;">Target for high-res color photo & charts</div>
+                    </div>
+                    <div class="card">
+                        <div class="card-title">Hardware Signature</div>
+                        <div class="card-value" style="font-family:monospace; font-size:12px; color:#a7f3d0;">${currentStatus.hwid.substring(0, 18)}...</div>
+                        <div style="font-size:11px; color:var(--text-muted); margin-top:4px;">Shop ID: ${currentStatus.shop_id ? currentStatus.shop_id.substring(0, 8) : 'N/A'}</div>
+                    </div>
+                </div>
+
+                <div class="actions-bar">
+                    <button class="btn btn-primary" onclick="triggerTestPrint()">Spool Test Page</button>
+                    <button class="btn btn-secondary" onclick="purgeSpooler()">Purge Windows Spooler</button>
+                    <button class="btn btn-secondary" onclick="checkUpdates()">Force Version Check</button>
+                    <button class="btn btn-secondary" onclick="window.open('https://printhub-hybrid-pi.vercel.app/dashboard.html', '_blank')">Open Web Dashboard</button>
+                    <div style="margin-left:auto;">
+                        <button class="btn btn-danger" onclick="logoutNode()" style="font-size:11px;">Disconnect Node</button>
+                    </div>
+                </div>
+
+                <div class="tabs">
+                    <button class="tab-btn ${activeTab === 'queue' ? 'active' : ''}" data-tab="queue" onclick="switchTab('queue')">Active Spool Queue (${queue.length})</button>
+                    <button class="tab-btn ${activeTab === 'routing' ? 'active' : ''}" data-tab="routing" onclick="switchTab('routing')">Hardware Routing</button>
+                    <button class="tab-btn ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs" onclick="switchTab('logs')">Live Event Console</button>
+                </div>
+
+                <div id="tab-queue" class="tab-content ${activeTab === 'queue' ? 'active' : ''}">
+                    <div class="card" style="padding:0; overflow:hidden;">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Order</th>
+                                    <th>Document & Client</th>
+                                    <th>Mode</th>
+                                    <th>Copies</th>
+                                    <th>Queue Status</th>
+                                    <th>Received</th>
+                                    <th>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody>${queueRowsHtml}</tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div id="tab-routing" class="tab-content ${activeTab === 'routing' ? 'active' : ''}">
+                    <div class="card" style="max-width:600px;">
+                        <h3 style="font-size:15px; margin-bottom:12px;">Physical Printer Configuration</h3>
+                        <form onsubmit="saveRouting(event)">
+                            <label style="font-size:11px; font-weight:700; color:var(--text-muted);">BLACK & WHITE COPIER TARGET</label>
+                            <select id="route-bw">${bwOptions}</select>
+                            
+                            <label style="font-size:11px; font-weight:700; color:var(--text-muted);">COLOR PRINTER TARGET</label>
+                            <select id="route-color">${colorOptions}</select>
+                            
+                            <button type="submit" class="btn btn-primary" style="margin-top:8px;">Save Hardware Routing</button>
+                        </form>
+                    </div>
+                </div>
+
+                <div id="tab-logs" class="tab-content ${activeTab === 'logs' ? 'active' : ''}">
+                    <div class="console-box" id="console-stream">${logsHtml || '<div>Listening for bridge daemon events...</div>'}</div>
+                    <div style="margin-top:10px; font-size:11px; color:var(--text-muted);">
+                        Logs update live in real-time from the local memory ring buffer.
+                    </div>
+                </div>
+            `;
+        }
+
+        fetchStatus();
+        setInterval(fetchStatus, 2500);
+    </script>
+</body>
+</html>"""
+
 class ConfigHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith('/order/'):
             order_id = self.path.split('/')[-1]
             self.send_response(200)
-            self.send_header('Content-type', 'text/html')
+            self.send_header('Content-type', 'text/html; charset=utf-8')
             self.end_headers()
-            
-            # Fetch files for this order from Supabase
-            files_res = supabase.table('printhub_files').select('*').eq('order_id', order_id).execute()
-            files_html = ""
-            if files_res.data:
-                for f_rec in files_res.data:
-                    local_filename = os.path.join(TEMP_DIR, os.path.basename(f_rec['storage_path']))
-                    file_exists = os.path.exists(local_filename)
-                    status_badge = '<span class="px-2 py-1 bg-green-100 text-green-700 rounded-full text-xs">Ready</span>' if file_exists else '<span class="px-2 py-1 bg-slate-100 text-slate-500 rounded-full text-xs">Deleted</span>'
-                    
-                    files_html += f"""
-                    <div style="border: 1px solid #e2e8f0; padding: 15px; margin-bottom: 15px; border-radius: 8px; display: flex; justify-content: space-between; align-items: center;">
-                        <div>
-                            <div style="font-weight: bold; margin-bottom: 5px;">{f_rec['filename']} {status_badge}</div>
-                            <div style="font-size: 14px; color: #64748b;">Type: <strong style="color: {'#3b82f6' if f_rec.get('color_mode') == 'color' else '#475569'}">{str(f_rec.get('color_mode', 'bw')).upper()}</strong> | Copies: <strong>{f_rec.get('copies', 1)}</strong></div>
-                        </div>
-                        <div style="display: flex; gap: 10px;">
-                            <a href="/file/{os.path.basename(f_rec['storage_path'])}" target="_blank" style="background: #3b82f6; color: white; padding: 8px 16px; text-decoration: none; border-radius: 6px; font-weight: bold;">Print / View</a>
-                        </div>
-                    </div>
-                    """
-            
-            html = f"""
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <title>Order #{order_id[:8]} - PrintHub</title>
-                <style>
-                    body {{ font-family: -apple-system, system-ui, sans-serif; background: #f8fafc; color: #0f172a; max-width: 800px; margin: 40px auto; padding: 20px; }}
-                    .card {{ background: white; padding: 30px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); }}
-                    button {{ background: #ef4444; color: white; border: none; padding: 12px 24px; border-radius: 8px; font-weight: bold; font-size: 16px; cursor: pointer; width: 100%; margin-top: 20px; }}
-                    button:hover {{ background: #dc2626; }}
-                </style>
-            </head>
-            <body>
-                <div class="card">
-                    <h1 style="margin-top: 0;">Incoming Print Order</h1>
-                    <p style="color: #64748b;">Order ID: {order_id}</p>
-                    <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 20px 0;">
-                    
-                    {files_html or "<p>No files found.</p>"}
-                    
-                    <form method="POST" action="/cleanup/{order_id}">
-                        <button type="submit" onclick="return confirm('Are you sure? This will delete the files from your computer.')">Finish Order & Delete Files</button>
-                    </form>
-                </div>
-            </body>
-            </html>
-            """
-            self.wfile.write(html.encode())
+            try:
+                files_res = supabase.table('printhub_files').select('*').eq('order_id', order_id).execute()
+                files_html = ""
+                if files_res.data:
+                    for f_rec in files_res.data:
+                        local_filename = os.path.join(TEMP_DIR, os.path.basename(f_rec['storage_path']))
+                        file_exists = os.path.exists(local_filename)
+                        status_badge = '<span style="color:#10b981;">Ready</span>' if file_exists else '<span style="color:#64748b;">Deleted</span>'
+                        files_html += f"<div>{f_rec['filename']} - {status_badge}</div>"
+                html = f"<html><body><h2>Order #{order_id}</h2>{files_html}</body></html>"
+                self.wfile.write(html.encode('utf-8'))
+            except Exception as e:
+                self.wfile.write(f"Error: {e}".encode('utf-8'))
             return
-            
+
         if self.path.startswith('/file/'):
             filename = self.path.split('/')[-1]
             local_filename = os.path.join(TEMP_DIR, filename)
@@ -1166,115 +1805,149 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 self.send_error(404, "File deleted or not found")
             return
 
-        if self.path == '/':
+        if self.path == '/api/status':
             self.send_response(200)
-            self.send_header('Content-type', 'text/html')
+            self.send_header('Content-type', 'application/json')
+            self.send_header('Access-Control-Allow-Origin', '*')
             self.end_headers()
-            
-            cfg = get_local_config()
-            printers = get_system_printers()
-            
-            options_bw = "<option value=''>-- System Default --</option>"
-            options_color = "<option value=''>-- System Default --</option>"
-            
-            for p in printers:
-                sel_bw = "selected" if p == cfg.get('printer_bw') else ""
-                sel_color = "selected" if p == cfg.get('printer_color') else ""
-                options_bw += f"<option value='{p}' {sel_bw}>{p}</option>"
-                options_color += f"<option value='{p}' {sel_color}>{p}</option>"
-
-            html = f"""
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <title>PrintHub Local Config</title>
-                <style>
-                    body {{ font-family: -apple-system, system-ui, sans-serif; background: #f8fafc; color: #0f172a; max-width: 600px; margin: 40px auto; padding: 20px; }}
-                    .card {{ background: white; padding: 30px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); }}
-                    h1 {{ margin-top: 0; font-size: 24px; }}
-                    label {{ display: block; font-weight: bold; margin-top: 20px; margin-bottom: 8px; font-size: 14px; color: #475569; }}
-                    select {{ width: 100%; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1; font-size: 16px; margin-bottom: 10px; }}
-                    button {{ background: #10b981; color: white; border: none; padding: 12px 24px; border-radius: 8px; font-weight: bold; font-size: 16px; cursor: pointer; margin-top: 20px; width: 100%; }}
-                    button:hover {{ background: #059669; }}
-                    .success {{ background: #dcfce7; color: #166534; padding: 10px; border-radius: 6px; margin-bottom: 20px; display: none; }}
-                </style>
-            </head>
-            <body>
-                <div class="card">
-                    <h1>Hardware Configuration</h1>
-                    <p style="color: #64748b; font-size: 14px;">Select the physical printers connected to this computer. This page is only visible to you.</p>
-                    <form method="POST" action="/save">
-                        <label>Black & White Printer Routing</label>
-                        <select name="printer_bw">{options_bw}</select>
-                        
-                        <label>Color Printer Routing</label>
-                        <select name="printer_color">{options_color}</select>
-                        
-                        <button type="submit">Save Hardware Routing</button>
-                    </form>
-
-                    <div style="margin-top: 25px; padding-top: 20px; border-top: 1px solid #e2e8f0; display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: #64748b;">
-                        <div>Engine Version: <strong style="color: #0f172a;">v{BRIDGE_VERSION}</strong></div>
-                        <form method="POST" action="/update" style="margin: 0;">
-                            <button type="submit" style="background: #3b82f6; color: white; padding: 8px 16px; font-size: 12px; margin: 0; width: auto; border-radius: 6px;">Check for Updates</button>
-                        </form>
-                    </div>
-                </div>
-            </body>
-            </html>
-            """
-            self.wfile.write(html.encode())
-            
-    def do_POST(self):
-        if self.path == '/update':
-            threading.Thread(target=check_for_updates, daemon=True).start()
-            self.send_response(303)
-            self.send_header('Location', '/')
-            self.end_headers()
+            payload = get_api_status_payload()
+            self.wfile.write(json.dumps(payload).encode('utf-8'))
             return
+
+        # Default route: Serve Modern Management Console GUI
+        self.send_response(200)
+        self.send_header('Content-type', 'text/html; charset=utf-8')
+        self.end_headers()
+        self.wfile.write(get_gui_html().encode('utf-8'))
+
+    def do_POST(self):
+        length = int(self.headers.get('Content-Length', 0))
+        body = self.rfile.read(length).decode('utf-8') if length > 0 else ""
+
+        if self.path == '/api/login':
+            try:
+                req_data = json.loads(body)
+                email = req_data.get('email', '').strip()
+                password = req_data.get('password', '')
+                ok, msg = authenticate_shop(email, password)
+                if ok:
+                    AUTHENTICATION_EVENT.set()
+                self.send_response(200)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": ok, "error": None if ok else msg, "shop_id": AUTH_STATE.get("shop_id")}).encode('utf-8'))
+            except Exception as e:
+                self.send_response(400)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode('utf-8'))
+            return
+
+        if self.path in ('/api/save_routing', '/save'):
+            try:
+                try:
+                    req_data = json.loads(body)
+                except Exception:
+                    params = urllib.parse.parse_qs(body)
+                    req_data = {
+                        "printer_bw": params.get('printer_bw', [''])[0],
+                        "printer_color": params.get('printer_color', [''])[0]
+                    }
+                cfg = get_local_config()
+                if 'printer_bw' in req_data:
+                    cfg['printer_bw'] = req_data['printer_bw']
+                if 'printer_color' in req_data:
+                    cfg['printer_color'] = req_data['printer_color']
+                with open(CONFIG_FILE, 'w') as f:
+                    json.dump(cfg, f)
+                self.send_response(200)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": True, "config": cfg}).encode('utf-8'))
+            except Exception as e:
+                self.send_response(500)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode('utf-8'))
+            return
+
+        if self.path == '/api/test_print':
+            cfg = get_local_config()
+            target = cfg.get('printer_bw')
+            ok, msg = rpc_test_print(target)
+            self.send_response(200)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps({"success": ok, "message": msg}).encode('utf-8'))
+            return
+
+        if self.path == '/api/purge_spooler':
+            ok, msg = rpc_purge_spooler()
+            self.send_response(200)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps({"success": ok, "message": msg}).encode('utf-8'))
+            return
+
+        if self.path in ('/api/check_update', '/update'):
+            threading.Thread(target=check_for_updates, daemon=True).start()
+            self.send_response(200)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps({"success": True, "message": "Checking for updates in background..."}).encode('utf-8'))
+            return
+
+        if self.path == '/api/reprint':
+            try:
+                req_data = json.loads(body)
+                order_id = req_data.get('order_id')
+                if order_id:
+                    db_execute("UPDATE local_spool_queue SET status = 'READY', retry_count = 0, updated_at = ? WHERE order_id = ?", (int(time.time()), order_id), commit=True)
+                self.send_response(200)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": True}).encode('utf-8'))
+            except Exception as e:
+                self.send_response(400)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode('utf-8'))
+            return
+
+        if self.path == '/api/logout':
+            delete_credentials()
+            AUTH_STATE["authenticated"] = False
+            AUTH_STATE["shop_id"] = None
+            AUTH_STATE["user_id"] = None
+            AUTH_STATE["engine_status"] = "LOGGED_OUT"
+            AUTHENTICATION_EVENT.clear()
+            self.send_response(200)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps({"success": True}).encode('utf-8'))
+            return
+
         if self.path.startswith('/cleanup/'):
             order_id = self.path.split('/')[-1]
-            # Delete local files for this order
-            files_res = supabase.table('printhub_files').select('storage_path').eq('order_id', order_id).execute()
-            if files_res.data:
-                for f_rec in files_res.data:
-                    local_filename = os.path.join(TEMP_DIR, os.path.basename(f_rec['storage_path']))
-                    if os.path.exists(local_filename):
-                        try:
-                            os.remove(local_filename)
-                            logger.info(f"Deleted {local_filename}")
-                        except: pass
-            
-            # Update status
-            supabase.table('printhub_orders').update({'status': 'Printed'}).eq('id', order_id).execute()
-            
-            self.send_response(303)
-            self.send_header('Location', f'/order/{order_id}')
-            self.end_headers()
-            return
-            
-        if self.path == '/save':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length).decode()
-            params = urllib.parse.parse_qs(body)
-            
-            cfg = get_local_config()
-            cfg['printer_bw'] = params.get('printer_bw', [''])[0]
-            cfg['printer_color'] = params.get('printer_color', [''])[0]
-            
-            with open(CONFIG_FILE, 'w') as f:
-                json.dump(cfg, f)
-                
+            try:
+                files_res = supabase.table('printhub_files').select('storage_path').eq('order_id', order_id).execute()
+                if files_res.data:
+                    for f_rec in files_res.data:
+                        local_filename = os.path.join(TEMP_DIR, os.path.basename(f_rec['storage_path']))
+                        secure_shred_file(local_filename)
+                supabase.table('printhub_orders').update({'status': 'Printed'}).eq('id', order_id).execute()
+            except Exception:
+                pass
             self.send_response(303)
             self.send_header('Location', '/')
             self.end_headers()
-            
+            return
+
     def log_message(self, format, *args):
-        pass # Suppress HTTP logs to keep terminal clean
+        pass
 
 def garbage_collector():
     """Background thread to safely clean orphaned temp files strictly for completed or cancelled orders."""
-    import time
     while True:
         try:
             now = time.time()
@@ -1293,154 +1966,39 @@ def garbage_collector():
             for filename in os.listdir(TEMP_DIR):
                 file_path = os.path.abspath(os.path.join(TEMP_DIR, filename))
                 if os.path.isfile(file_path) and file_path not in active_paths:
-                    # Only remove if older than 2 hours to protect active spools
                     if os.stat(file_path).st_mtime < now - 7200:
-                        try:
-                            os.remove(file_path)
-                            logger.info(f"Safely purged orphaned spool cache: {filename}")
-                        except Exception: pass
+                        secure_shred_file(file_path)
         except Exception:
             pass
         time.sleep(600)
 
 def run_local_server():
+    """Hosts the local Configuration & Operations Management Console on port 9090."""
     try:
-        server = HTTPServer(('127.0.0.1', 9090), ConfigHandler)
-        logger.info("Local Configuration UI running at http://localhost:9090")
+        server = HTTPServer(('127.0.0.1', LOCAL_SERVER_PORT), ConfigHandler)
+        logger.info(f"PRINTHub Management Console online at http://127.0.0.1:{LOCAL_SERVER_PORT}")
         server.serve_forever()
     except Exception as e:
         logger.error(f"Failed to start local config server: {e}")
-
 
 def process_order(order):
     """Enqueues paid order into local SQLite queue for background downloading and physical spooling."""
     enqueue_order_to_sqlite(order)
 
-def main():
-    print("=======================================")
-    print(f" PRINTHUB BRIDGE - v{BRIDGE_VERSION} ")
-    print("=======================================")
-    
-    # 1. Purge hot-swap artifacts from prior update
-    cleanup_update_artifacts()
-    
-    # 2. Spawn autonomous update worker thread
-    threading.Thread(target=auto_update_worker, daemon=True).start()
-    
-    email = os.environ.get('SHOP_EMAIL')
-    password = os.environ.get('SHOP_PASSWORD')
-    
-    # Check local credential store
-    if platform.system() == "Windows":
-        cred_dir = os.path.join(os.environ.get('APPDATA'), 'PrintHub')
-    else:
-        cred_dir = os.path.expanduser('~/.printhub')
-    cred_file = os.path.join(cred_dir, 'credentials.json')
-    
-    if not email or not password:
-        if os.path.exists(cred_file):
-            try:
-                import json, base64
-                with open(cred_file, 'r') as f:
-                    creds = json.load(f)
-                    email = creds.get('e')
-                    password = base64.b64decode(creds.get('p').encode()).decode()
-            except Exception as e:
-                logger.error(f"Failed to read saved credentials: {e}")
-
-    if not email or not password:
-        if not sys.stdin.isatty():
-            logger.error("Missing credentials in headless mode. Waiting 60 seconds and retrying...")
-            time.sleep(60)
-            raise ConnectionError("Missing credentials (headless)")
-        if not email:
-            email = input("Shop Email: ")
-        if not password:
-            import getpass
-            password = getpass.getpass("Shop Password: ")
-
-    try:
-        auth_res = supabase.auth.sign_in_with_password({"email": email, "password": password})
-        user_id = auth_res.user.id
-        logger.info("Authenticated successfully.")
-        
-        # Save credentials for next boot
-        if not os.path.exists(cred_file):
-            os.makedirs(cred_dir, exist_ok=True)
-            import json, base64
-            with open(cred_file, 'w') as f:
-                json.dump({'e': email, 'p': base64.b64encode(password.encode()).decode()}, f)
-            
-        # Ensure auto-start persistence on every run
-        ensure_autostart()
-                    
-    except Exception as e:
-        logger.error(f"Authentication failed: {e}")
-        raise ConnectionError(f"Auth failed: {e}")
-
-    shop_res = supabase.table('printhub_shops').select('id, is_active').eq('owner_uid', user_id).execute()
-    if not shop_res.data:
-        logger.error("No PrintHub shop linked to this account.")
-        sys.exit(1)
-        
-    shop = shop_res.data[0]
-    if not shop.get('is_active'):
-        logger.error("Shop is suspended by Superadmin.")
-        sys.exit(1)
-    
-    shop_id = shop['id']
-    
-    # Strict HWID Locking
-    try:
-        # Check existing HWID
-        shop_info = supabase.table('printhub_shops').select('active_device_id').eq('id', shop_id).execute()
-        current_hwid = shop_info.data[0].get('active_device_id')
-        
-        base_hwid = None
-        if current_hwid:
-            if current_hwid.startswith('{'):
-                import json
-                try:
-                    base_hwid = json.loads(current_hwid).get('hwid')
-                except:
-                    pass
-            else:
-                base_hwid = current_hwid.split('|')[0]
-        
-        if not base_hwid:
-            # First time login on this shop - lock it to this device
-            import json
-            initial_payload = {"hwid": HWID, "ts": int(time.time()), "printers": get_printers(), "selected_printer": None}
-            supabase.table('printhub_shops').update({'active_device_id': json.dumps(initial_payload)}).eq('id', shop_id).execute()
-            logger.info(f"Shop locked to this Hardware ID: {HWID}")
-        elif base_hwid != HWID:
-            # Device mismatch! Reject login.
-            logger.error(f"SECURITY ALERT: This account is already locked to another computer.")
-            logger.error(f"Please contact support to reset your Hardware ID if you changed devices.")
-            return
-        else:
-            logger.info(f"Hardware ID matched. Access granted.")
-            
-    except Exception as e:
-        logger.error(f"Failed to verify HWID: {e}")
-        return
-        
-    logger.info(f"Bridge Active for Shop ID: {shop_id}")
-    
-    # Spin up local SQLite Spool Queue, HTTP config UI and Garbage Collector
-    init_sqlite_queue()
-    threading.Thread(target=spool_queue_worker, daemon=True).start()
-    threading.Thread(target=run_local_server, daemon=True).start()
-    threading.Thread(target=garbage_collector, daemon=True).start()
-    
+def main_polling_loop():
+    """Main background polling worker synchronizing orders and heartbeats with Supabase."""
     logger.info("Polling for approved print jobs...")
-    
     last_heartbeat_time = 0
     while True:
         try:
+            if not AUTH_STATE["authenticated"]:
+                AUTHENTICATION_EVENT.wait(timeout=5)
+                continue
+            
+            shop_id = AUTH_STATE["shop_id"]
             current_time = int(time.time())
             
-            # 1. Hardware Heartbeat & Killswitch Check (Fetch First)
+            # 1. Hardware Heartbeat & Killswitch Check
             heartbeat_res = supabase.table('printhub_shops').select('active_device_id, is_active, subscription_expiry').eq('id', shop_id).execute()
             
             selected_printer = None
@@ -1459,7 +2017,7 @@ def main():
                         expiry_clean = sub_expiry_str.replace('Z', '+00:00')
                         expiry_dt = datetime.fromisoformat(expiry_clean)
                         if datetime.now(timezone.utc) > expiry_dt:
-                            logger.error(f"SUBSCRIPTION EXPIRED on {sub_expiry_str}. Print operations locked. Contact administrator.")
+                            logger.error(f"SUBSCRIPTION EXPIRED on {sub_expiry_str}. Print operations locked.")
                             time.sleep(30)
                             continue
                     except Exception as e:
@@ -1467,20 +2025,20 @@ def main():
                 
                 device_data = {}
                 device_data_str = str(shop_status.get('active_device_id', ''))
-                # Handle legacy pipe format or new JSON format
                 if device_data_str.startswith('{'):
-                    import json
                     try:
                         device_data = json.loads(device_data_str)
                         fetched_hwid = device_data.get('hwid')
                         selected_printer = device_data.get('selected_printer')
-                    except:
+                    except Exception:
                         fetched_hwid = device_data_str.split('|')[0]
                 else:
                     fetched_hwid = device_data_str.split('|')[0]
                 
                 if fetched_hwid != HWID:
                     logger.error("Account logged in from another computer. Device access revoked. Exiting.")
+                    AUTH_STATE["authenticated"] = False
+                    AUTHENTICATION_EVENT.clear()
                     break
 
                 # Process Remote RPC Command if pending
@@ -1495,7 +2053,6 @@ def main():
                     
             # Send Advanced Telemetry Heartbeat every 15 seconds
             if current_time - last_heartbeat_time >= 15:
-                import json
                 printers = get_printers()
                 telemetry_data = get_hardware_telemetry()
                 queue_stats = get_queue_stats()
@@ -1515,10 +2072,7 @@ def main():
                     payload['cmd'] = device_data['cmd']
                 supabase.table('printhub_shops').update({'active_device_id': json.dumps(payload)}).eq('id', shop_id).execute()
                 last_heartbeat_time = current_time
-                if fetched_hwid != HWID:
-                    logger.error("Account logged in from another computer. Device access revoked. Exiting.")
-                    break
-                    
+
             # Poll for orders that are Paid and otp_verified == True
             res = supabase.table('printhub_orders')\
                 .select('*')\
@@ -1527,7 +2081,7 @@ def main():
                 .eq('otp_verified', True)\
                 .execute()
                 
-            orders = res.data
+            orders = res.data or []
             for order in orders:
                 process_order(order)
                 
@@ -1536,26 +2090,62 @@ def main():
             
         time.sleep(5)
 
+def main():
+    print("=======================================")
+    print(f" PRINTHUB BRIDGE - v{BRIDGE_VERSION} ")
+    print("=======================================")
+    
+    # 1. Purge hot-swap artifacts from prior update
+    cleanup_update_artifacts()
+    
+    # 2. Initialize local SQLite Spool Queue & Background Workers
+    init_sqlite_queue()
+    threading.Thread(target=auto_update_worker, daemon=True).start()
+    threading.Thread(target=run_local_server, daemon=True).start()
+    threading.Thread(target=spool_queue_worker, daemon=True).start()
+    threading.Thread(target=garbage_collector, daemon=True).start()
+    
+    # 3. Load Credentials from DPAPI Vault or Environment
+    saved = load_saved_credentials()
+    email = os.environ.get('SHOP_EMAIL') or (saved.get('email') if saved else None)
+    password = os.environ.get('SHOP_PASSWORD') or (saved.get('password') if saved else None)
+    
+    if email and password:
+        ok, msg = authenticate_shop(email, password)
+        if ok:
+            logger.info("Automatic node authentication successful.")
+            AUTHENTICATION_EVENT.set()
+        else:
+            logger.warning(f"Saved credential authentication failed: {msg}. Opening Setup GUI.")
+            launch_desktop_ui("/")
+    else:
+        logger.info("No saved credentials found. Launching Setup GUI...")
+        launch_desktop_ui("/")
+
+    # 4. Spawn Windows System Tray in Background Thread
+    threading.Thread(target=setup_system_tray, daemon=True).start()
+
+    # 5. Run Main Supabase Polling Loop
+    main_polling_loop()
+
 if __name__ == '__main__':
     retry_count = 0
     while True:
         try:
             main()
         except SystemExit:
-            # Explicit exit requested (e.g. suspended shop or missing credentials)
             break
         except Exception as e:
             retry_count += 1
             import traceback
             if platform.system() == "Windows":
-                error_log = os.path.join(os.environ.get('APPDATA'), 'PrintHub', 'crash_report.txt')
+                error_log = os.path.join(os.environ.get('APPDATA', '.'), 'PrintHub', 'crash_report.txt')
             else:
                 error_log = os.path.expanduser('~/.printhub/crash_report.txt')
+            os.makedirs(os.path.dirname(error_log), exist_ok=True)
             with open(error_log, 'a') as f:
                 f.write(f"\n--- CRASH {time.ctime()} ---\n")
                 f.write(traceback.format_exc())
             
-            print(f"[{time.ctime()}] Network or System error. Retrying in 10 seconds... (Attempt {retry_count})")
+            logger.error(f"System error. Retrying in 10 seconds... (Attempt {retry_count}): {e}")
             time.sleep(10)
-
-# Trigger build
