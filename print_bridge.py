@@ -360,11 +360,13 @@ logger = logging.getLogger('PrintBridge')
 
 # Master In-Memory Log Buffer for Superadmin Real-Time Terminal Telemetry
 import collections, re
-LOG_BUFFER = collections.deque(maxlen=40)
+LOG_BUFFER = collections.deque(maxlen=100)
+TELEMETRY_DIRTY = False
 
 class RingBufferLogHandler(logging.Handler):
     """Buffers live bridge execution logs for delivery to Superadmin Console."""
     def emit(self, record):
+        global TELEMETRY_DIRTY
         try:
             msg = self.format(record)
             clean_msg = re.sub(r'\x1b\[[0-9;]*m', '', msg)
@@ -374,6 +376,8 @@ class RingBufferLogHandler(logging.Handler):
                 "level": record.levelname,
                 "msg": clean_msg
             })
+            if record.levelno >= logging.WARNING or "error" in clean_msg.lower() or "fail" in clean_msg.lower():
+                TELEMETRY_DIRTY = True
         except Exception:
             pass
 
@@ -991,6 +995,19 @@ def execute_remote_rpc(cmd, shop_id, current_payload):
     message = ""
     if action == "purge_spooler":
         success, message = rpc_purge_spooler()
+    elif action == "restart_spooler":
+        if platform.system() == "Windows":
+            try:
+                creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                subprocess.run(['net', 'stop', 'spooler'], capture_output=True, timeout=12, creationflags=creation_flags)
+                subprocess.run(['net', 'start', 'spooler'], capture_output=True, timeout=12, creationflags=creation_flags)
+                success, message = True, "Windows Print Spooler service successfully restarted."
+            except Exception as e:
+                success, message = False, f"Failed to restart spooler service: {e}"
+        else:
+            success, message = True, "Simulated spooler service restart (Mock environment)."
+    elif action == "flush_telemetry" or action == "diagnose":
+        success, message = True, "Live hardware diagnostics and execution logs flushed to Superadmin."
     elif action == "test_print":
         success, message = rpc_test_print(target_printer)
     elif action == "check_update":
@@ -2311,11 +2328,15 @@ def main_polling_loop():
                     device_data['cmd'] = None
                     device_data['cmd_result'] = rpc_res
                     device_data['ts'] = current_time
+                    device_data['hardware'] = get_hardware_telemetry()
+                    device_data['queue'] = get_queue_stats()
+                    device_data['logs'] = get_recent_logs()
                     supabase.table('printhub_shops').update({'active_device_id': json.dumps(device_data)}).eq('id', shop_id).execute()
                     last_heartbeat_time = current_time
+                    TELEMETRY_DIRTY = False
                     
-            # Send Advanced Telemetry Heartbeat every 15 seconds
-            if current_time - last_heartbeat_time >= 15:
+            # Send Advanced Telemetry Heartbeat immediately on dirty or every 6 seconds
+            if TELEMETRY_DIRTY or (current_time - last_heartbeat_time >= 6):
                 printers = get_printers()
                 telemetry_data = get_hardware_telemetry()
                 queue_stats = get_queue_stats()
@@ -2335,6 +2356,7 @@ def main_polling_loop():
                     payload['cmd'] = device_data['cmd']
                 supabase.table('printhub_shops').update({'active_device_id': json.dumps(payload)}).eq('id', shop_id).execute()
                 last_heartbeat_time = current_time
+                TELEMETRY_DIRTY = False
 
             # Poll for orders that are Paid and otp_verified == True
             res = supabase.table('printhub_orders')\
@@ -2351,7 +2373,7 @@ def main_polling_loop():
         except Exception as e:
             logger.error(f"Error during polling: {e}")
             
-        time.sleep(5)
+        time.sleep(2)
 
 def main():
     print("=======================================")
