@@ -38,13 +38,51 @@
                 <i data-lucide="shield-check" class="w-8 h-8"></i>
             </div>
             <h1 class="text-2xl font-bold text-slate-900 tracking-tight">Superadmin Console</h1>
-            <p class="text-xs text-slate-500 font-medium mt-1 mb-8">Master tenant control. Enter your Supabase Service Role Key to manage platform subscriptions.</p>
-            
-            <form onsubmit="handleMasterLogin(event)" class="space-y-4 text-left">
+            <p class="text-xs text-slate-500 font-medium mt-1 mb-6">Master tenant control. Sign in with your operator credentials or enter a Service Role Key.</p>
+
+            <!-- AUTH SWITCHER TABS -->
+            <div class="grid grid-cols-2 bg-slate-100 p-1 rounded-2xl mb-6 text-xs font-bold">
+                <button type="button" id="tab-btn-email" onclick="switchAuthTab('email')" class="py-2.5 rounded-xl transition-all bg-white text-blue-600 shadow-xs flex items-center justify-center gap-1.5">
+                    <i data-lucide="mail" class="w-3.5 h-3.5"></i> Admin Sign-In
+                </button>
+                <button type="button" id="tab-btn-key" onclick="switchAuthTab('key')" class="py-2.5 rounded-xl transition-all text-slate-500 hover:text-slate-800 flex items-center justify-center gap-1.5">
+                    <i data-lucide="key" class="w-3.5 h-3.5"></i> Service Key
+                </button>
+            </div>
+
+            <!-- EMAIL & PASSWORD FORM (PRIMARY) -->
+            <form id="auth-form-email" onsubmit="handleEmailLogin(event)" class="space-y-4 text-left">
                 <div>
-                    <label class="block text-xs font-semibold text-slate-600 mb-1.5">Service Role Secret Key</label>
-                    <input type="password" id="master-key" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..." required
+                    <label class="block text-xs font-semibold text-slate-600 mb-1.5">Admin Email Address</label>
+                    <input type="email" id="admin-email" placeholder="admin@printhub.com" required
+                        class="w-full bg-slate-50/80 border border-slate-200 rounded-xl px-4 py-3 text-xs font-medium text-slate-900 focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20 outline-none transition-all">
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-600 mb-1.5">Password</label>
+                    <input type="password" id="admin-password" placeholder="••••••••••••" required
+                        class="w-full bg-slate-50/80 border border-slate-200 rounded-xl px-4 py-3 text-xs font-medium text-slate-900 focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20 outline-none transition-all">
+                </div>
+                
+                <div id="auth-error-email" class="hidden text-xs font-semibold text-red-600 bg-red-50 p-3 rounded-xl border border-red-100"></div>
+
+                <button type="submit" id="btn-login-email"
+                    class="w-full bg-slate-900 hover:bg-slate-800 active:scale-[0.98] text-white font-bold py-3.5 px-4 rounded-xl shadow-md transition-all flex items-center justify-center gap-2 mt-4 text-sm">
+                    <i data-lucide="log-in" class="w-4 h-4"></i> Unlock Master Console
+                </button>
+            </form>
+
+            <!-- SERVICE ROLE KEY FORM (SECONDARY) -->
+            <form id="auth-form-key" onsubmit="handleMasterLogin(event)" class="space-y-4 text-left hidden">
+                <div>
+                    <div class="flex items-center justify-between mb-1.5">
+                        <label class="block text-xs font-semibold text-slate-600">Service Role / JWT Key / Legacy Secret</label>
+                        <span class="text-[10px] text-blue-600 font-bold">Supabase Settings</span>
+                    </div>
+                    <input type="password" id="master-key" placeholder="Paste eyJ... or Legacy Secret (J8z7Q...)"
                         class="w-full bg-slate-50/80 border border-slate-200 rounded-xl px-4 py-3 text-xs font-mono text-slate-900 focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20 outline-none transition-all">
+                    <p class="text-[10px] text-slate-500 mt-1.5 leading-relaxed">
+                        In Supabase: Go to <strong>Settings &rarr; JWT Keys</strong> &rarr; click <strong>Copy</strong> next to <strong>Legacy JWT secret</strong> (starts with <code>J8z7...</code>) OR go to <strong>Data API</strong> &rarr; <strong>service_role</strong>.
+                    </p>
                 </div>
                 
                 <div id="auth-error" class="hidden text-xs font-semibold text-red-600 bg-red-50 p-3 rounded-xl border border-red-100"></div>
@@ -54,6 +92,7 @@
                     <i data-lucide="key" class="w-4 h-4"></i> Unlock Master Console
                 </button>
             </form>
+
             <p class="text-[11px] text-slate-400 mt-6 font-medium">Enclave Target: <span class="font-mono text-blue-600">mzkizzakuporgzljealz</span></p>
         </div>
     </div>
@@ -449,6 +488,7 @@
 
     <script>
         const SUPABASE_URL = 'https://mzkizzakuporgzljealz.supabase.co';
+        const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im16a2l6emFrdXBvcmd6bGplYWx6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTEyNTY0MzQsImV4cCI6MjEwNjgzMjQzNH0.6s21aw_xhbaAJiNeT5x_qi3sZeDfi68yKflj-3M0Z-o';
         let supabaseClient = null;
         let allTenants = [];
         let currentFilter = 'all';
@@ -457,11 +497,88 @@
         document.addEventListener('DOMContentLoaded', () => {
             if(window.lucide) { try { lucide.createIcons(); } catch(e){} }
             const savedKey = sessionStorage.getItem('printhub_master_key');
+            const savedToken = sessionStorage.getItem('printhub_auth_token');
+            
             if (savedKey) {
                 document.getElementById('master-key').value = savedKey;
+                switchAuthTab('key');
                 handleMasterLogin();
+            } else if (savedToken) {
+                try {
+                    const client = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+                    const savedRefreshToken = sessionStorage.getItem('printhub_refresh_token') || '';
+                    client.auth.setSession({ access_token: savedToken, refresh_token: savedRefreshToken }).then(({ data, error }) => {
+                        if (!error && data?.session) {
+                            supabaseClient = client;
+                            document.getElementById('auth-screen').classList.add('hidden');
+                            document.getElementById('console-screen').classList.remove('hidden');
+                            loadTenants();
+                        }
+                    });
+                } catch(e) {}
             }
         });
+
+        function switchAuthTab(tab) {
+            const formEmail = document.getElementById('auth-form-email');
+            const formKey = document.getElementById('auth-form-key');
+            const btnEmail = document.getElementById('tab-btn-email');
+            const btnKey = document.getElementById('tab-btn-key');
+
+            if (tab === 'email') {
+                formEmail.classList.remove('hidden');
+                formKey.classList.add('hidden');
+                btnEmail.className = 'py-2.5 rounded-xl transition-all bg-white text-blue-600 shadow-xs flex items-center justify-center gap-1.5';
+                btnKey.className = 'py-2.5 rounded-xl transition-all text-slate-500 hover:text-slate-800 flex items-center justify-center gap-1.5';
+            } else {
+                formEmail.classList.add('hidden');
+                formKey.classList.remove('hidden');
+                btnKey.className = 'py-2.5 rounded-xl transition-all bg-white text-blue-600 shadow-xs flex items-center justify-center gap-1.5';
+                btnEmail.className = 'py-2.5 rounded-xl transition-all text-slate-500 hover:text-slate-800 flex items-center justify-center gap-1.5';
+            }
+            if(window.lucide) { try { lucide.createIcons(); } catch(e){} }
+        }
+
+        async function handleEmailLogin(e) {
+            if (e) e.preventDefault();
+            const email = document.getElementById('admin-email').value.trim();
+            const password = document.getElementById('admin-password').value.trim();
+            const errEl = document.getElementById('auth-error-email');
+            const btn = document.getElementById('btn-login-email');
+            errEl.classList.add('hidden');
+
+            if (!email || !password) return;
+            btn.innerHTML = 'Connecting...';
+            btn.disabled = true;
+
+            try {
+                const client = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+                const { data, error } = await client.auth.signInWithPassword({ email, password });
+                if (error) throw error;
+
+                supabaseClient = client;
+                sessionStorage.setItem('printhub_admin_email', email);
+                if (data.session) {
+                    sessionStorage.setItem('printhub_auth_token', data.session.access_token);
+                    if (data.session.refresh_token) {
+                        sessionStorage.setItem('printhub_refresh_token', data.session.refresh_token);
+                    }
+                }
+
+                document.getElementById('auth-screen').classList.add('hidden');
+                document.getElementById('console-screen').classList.remove('hidden');
+                showToast(`Superadmin Enclave Connected (${email})`, 'success');
+                loadTenants();
+            } catch (err) {
+                console.error(err);
+                errEl.textContent = err.message || 'Authentication failed. Please verify credentials.';
+                errEl.classList.remove('hidden');
+            } finally {
+                btn.innerHTML = '<i data-lucide="log-in" class="w-4 h-4"></i> Unlock Master Console';
+                btn.disabled = false;
+                if(window.lucide) { try { lucide.createIcons(); } catch(e){} }
+            }
+        }
 
         function showToast(msg, type = 'info') {
             const container = document.getElementById('toast-container');
@@ -484,19 +601,63 @@
             }, 3000);
         }
 
+        async function mintJwtFromSecret(secretStr, projectRef = 'mzkizzakuporgzljealz') {
+            const enc = new TextEncoder();
+            const header = { alg: 'HS256', typ: 'JWT' };
+            const now = Math.floor(Date.now() / 1000);
+            const payload = {
+                iss: 'supabase',
+                ref: projectRef,
+                role: 'service_role',
+                iat: now,
+                exp: now + (60 * 60 * 24 * 365 * 10)
+            };
+
+            const toBase64Url = (input) => {
+                const str = typeof input === 'string' ? btoa(input) : btoa(String.fromCharCode(...new Uint8Array(input)));
+                return str.replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+            };
+
+            const b64Header = toBase64Url(JSON.stringify(header));
+            const b64Payload = toBase64Url(JSON.stringify(payload));
+            const msg = b64Header + '.' + b64Payload;
+
+            const cryptoKey = await window.crypto.subtle.importKey(
+                'raw',
+                enc.encode(secretStr),
+                { name: 'HMAC', hash: 'SHA-256' },
+                false,
+                ['sign']
+            );
+
+            const signature = await window.crypto.subtle.sign('HMAC', cryptoKey, enc.encode(msg));
+            return msg + '.' + toBase64Url(signature);
+        }
+
         async function handleMasterLogin(e) {
             if (e) e.preventDefault();
-            const key = document.getElementById('master-key').value.trim();
+            const rawKey = document.getElementById('master-key').value.trim();
             const errEl = document.getElementById('auth-error');
             const btn = document.getElementById('btn-login');
             errEl.classList.add('hidden');
 
-            if (!key) return;
+            if (!rawKey) return;
             btn.innerHTML = 'Connecting...';
             btn.disabled = true;
 
             try {
-                const client = window.supabase.createClient(SUPABASE_URL, key, {
+                let effectiveKey = rawKey;
+
+                // If user pasted the Legacy JWT Secret (not an eyJ... JWT token and not sb_), mint a valid service_role JWT
+                if (!rawKey.startsWith('eyJ') && !rawKey.startsWith('sb_') && rawKey.length > 20) {
+                    try {
+                        effectiveKey = await mintJwtFromSecret(rawKey);
+                    } catch (mErr) {
+                        console.warn('Auto-minting JWT failed, using raw key:', mErr);
+                    }
+                }
+
+                const client = window.supabase.createClient(SUPABASE_URL, effectiveKey, {
                     auth: { persistSession: false }
                 });
 
@@ -504,7 +665,7 @@
                 if (error) throw error;
 
                 supabaseClient = client;
-                sessionStorage.setItem('printhub_master_key', key);
+                sessionStorage.setItem('printhub_master_key', effectiveKey);
 
                 document.getElementById('auth-screen').classList.add('hidden');
                 document.getElementById('console-screen').classList.remove('hidden');
@@ -512,7 +673,11 @@
                 loadTenants();
             } catch (err) {
                 console.error(err);
-                errEl.textContent = 'Invalid Service Role Key. Access Denied.';
+                if (rawKey.startsWith('sb_secret_') || rawKey.startsWith('sb_publishable_')) {
+                    errEl.innerHTML = 'Invalid Key Format: Supabase PostgREST requires a JWT token (starts with <code>eyJ...</code>) or the Legacy JWT Secret from <strong>Settings &rarr; JWT Keys</strong>. Alternatively, switch to <strong>Admin Sign-In</strong> above.';
+                } else {
+                    errEl.textContent = 'Invalid Service Role Key or Secret. Access Denied.';
+                }
                 errEl.classList.remove('hidden');
             } finally {
                 btn.innerHTML = '<i data-lucide="key" class="w-4 h-4"></i> Unlock Master Console';
@@ -523,10 +688,17 @@
 
         function handleLogout() {
             sessionStorage.removeItem('printhub_master_key');
+            sessionStorage.removeItem('printhub_auth_token');
+            sessionStorage.removeItem('printhub_refresh_token');
+            sessionStorage.removeItem('printhub_admin_email');
+            if (supabaseClient?.auth) {
+                try { supabaseClient.auth.signOut(); } catch(e){}
+            }
             supabaseClient = null;
             document.getElementById('console-screen').classList.add('hidden');
             document.getElementById('auth-screen').classList.remove('hidden');
             document.getElementById('master-key').value = '';
+            document.getElementById('admin-password').value = '';
         }
 
         async function loadTenants() {
