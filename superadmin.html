@@ -373,8 +373,8 @@
                             <span id="term-link-status" class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200">
                                 <span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span> Probing
                             </span>
-                            <span id="term-transport-badge" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-slate-100 text-slate-600 border border-slate-200">
-                                <span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span> Initializing
+                            <span id="term-transport-badge" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> REST On-Demand (Quota-Safe)
                             </span>
                         </div>
                         <p class="text-xs text-slate-500 font-mono mt-0.5" id="term-subdomain">subdomain.vercel.app</p>
@@ -386,11 +386,11 @@
                         <i data-lucide="zap" class="w-3.5 h-3.5 text-blue-600"></i> Ping Agent
                     </button>
                     <div class="flex items-center bg-white border border-slate-200 rounded-xl px-2 py-1 text-xs font-semibold text-slate-600 shadow-2xs">
-                        <span class="text-[10px] uppercase font-bold text-slate-400 mr-1.5">Stream:</span>
+                        <span class="text-[10px] uppercase font-bold text-slate-400 mr-1.5">Poll:</span>
                         <select id="term-poll-rate" onchange="changeTerminalPollRate(this.value)" class="bg-transparent outline-none font-bold text-slate-700 cursor-pointer text-xs">
-                            <option value="1000">1s (Turbo)</option>
-                            <option value="2000" selected>2s (Normal)</option>
-                            <option value="5000">5s (Eco)</option>
+                            <option value="2000">2s (Fast)</option>
+                            <option value="4000" selected>4s (Standard)</option>
+                            <option value="10000">10s (Eco)</option>
                             <option value="pause">Paused</option>
                         </select>
                     </div>
@@ -1139,17 +1139,17 @@
         }
 
         // ==========================================
-        // SUPERADMIN BRIDGE TERMINAL & RPC CONTROLLER
+        // SUPERADMIN BRIDGE TERMINAL & RPC CONTROLLER (QUOTA-SAFE REST)
         // ==========================================
         let terminalShopId = null;
         let terminalPollInterval = null;
-        let terminalPollRateMs = 2000;
-        let terminalChannel = null;
+        let terminalPollRateMs = 4000;
         let terminalLogsCache = [];
         let terminalCurrentFilter = 'all';
         let terminalSearchQuery = '';
         let terminalAutoScroll = true;
         let terminalCurrentShopRecord = null;
+        let terminalAutoSleepTimer = null;
 
         async function openSuperadminTerminal(shopId) {
             terminalShopId = shopId;
@@ -1164,7 +1164,7 @@
             document.getElementById('term-shop-name').textContent = shop ? shop.shop_name : 'Shop ' + shopId.substring(0, 8);
             document.getElementById('term-subdomain').textContent = shop ? `${shop.subdomain}.vercel.app (${shop.location || 'HQ'})` : shopId;
             document.getElementById('term-link-status').innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span> Probing';
-            document.getElementById('term-transport-badge').innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span> Connecting WS...';
+            document.getElementById('term-transport-badge').innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> REST On-Demand';
             document.getElementById('term-hwid').textContent = 'Querying...';
             document.getElementById('term-version').textContent = '...';
             document.getElementById('term-queue').textContent = '...';
@@ -1173,7 +1173,7 @@
             document.getElementById('term-devices-list').innerHTML = '';
             document.getElementById('term-rpc-status').classList.add('hidden');
             document.getElementById('term-log-search').value = '';
-            document.getElementById('term-log-pre').textContent = 'Subscribing to real-time bridge telemetry stream...';
+            document.getElementById('term-log-pre').textContent = 'Connecting to bridge diagnostic stream...';
             document.getElementById('term-log-count').textContent = '0 events';
 
             modal.classList.remove('hidden');
@@ -1182,69 +1182,41 @@
             // 1. Initial REST fetch
             await refreshCurrentTerminal(false);
 
-            // 2. Start Real-Time WebSocket Channel via Supabase
-            initTerminalRealtime(shopId);
-
-            // 3. Start Adaptive Polling Timer
+            // 2. Start Quota-Safe REST Polling
             startTerminalPolling();
+            resetTerminalAutoSleep();
         }
 
         function closeSuperadminTerminal() {
             stopTerminalPolling();
-            teardownTerminalRealtime();
+            clearTimeout(terminalAutoSleepTimer);
             document.getElementById('bridge-terminal-modal').classList.add('hidden');
             terminalShopId = null;
             terminalLogsCache = [];
             terminalCurrentShopRecord = null;
         }
 
-        function initTerminalRealtime(shopId) {
-            teardownTerminalRealtime();
-            if (!supabaseClient || typeof supabaseClient.channel !== 'function') return;
-
-            try {
-                const channelName = `superadmin-terminal-${shopId}-${Date.now()}`;
-                terminalChannel = supabaseClient.channel(channelName)
-                    .on('postgres_changes', {
-                        event: 'UPDATE',
-                        schema: 'public',
-                        table: 'printhub_shops',
-                        filter: `id=eq.${shopId}`
-                    }, (payload) => {
-                        if (payload && payload.new) {
-                            renderTerminalData(payload.new, 'Realtime WebSocket');
-                        }
-                    })
-                    .subscribe((status) => {
-                        const badge = document.getElementById('term-transport-badge');
-                        if (!badge) return;
-                        if (status === 'SUBSCRIBED') {
-                            badge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-100 text-emerald-800 border border-emerald-200';
-                            badge.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span> WS: Live';
-                        } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR') {
-                            badge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-blue-50 text-blue-700 border border-blue-200';
-                            badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-blue-500"></span> REST (${terminalPollRateMs/1000}s)`;
-                        }
-                    });
-            } catch (err) {
-                console.warn('Supabase realtime channel failed, polling will cover updates:', err);
-            }
-        }
-
-        function teardownTerminalRealtime() {
-            if (terminalChannel && supabaseClient) {
-                try {
-                    supabaseClient.removeChannel(terminalChannel);
-                } catch(e) {}
-                terminalChannel = null;
-            }
+        function resetTerminalAutoSleep() {
+            clearTimeout(terminalAutoSleepTimer);
+            // Auto-pause polling after 2 minutes of inactivity to protect API quotas
+            terminalAutoSleepTimer = setTimeout(() => {
+                if (terminalShopId && terminalPollInterval) {
+                    stopTerminalPolling();
+                    const badge = document.getElementById('term-transport-badge');
+                    if (badge) {
+                        badge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-50 text-amber-700 border border-amber-200';
+                        badge.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span> Auto-Paused (Quota Saver)';
+                    }
+                    showToast('Terminal stream paused to save Supabase API quota. Click Refresh to resume.', 'info');
+                }
+            }, 120000);
         }
 
         function startTerminalPolling() {
             stopTerminalPolling();
             if (terminalPollRateMs === 'pause') return;
             terminalPollInterval = setInterval(() => {
-                if (terminalShopId) {
+                if (terminalShopId && document.visibilityState === 'visible') {
                     refreshCurrentTerminal(true);
                 }
             }, terminalPollRateMs);
@@ -1258,6 +1230,7 @@
         }
 
         function changeTerminalPollRate(val) {
+            resetTerminalAutoSleep();
             if (val === 'pause') {
                 terminalPollRateMs = 'pause';
                 stopTerminalPolling();
@@ -1267,10 +1240,24 @@
                     badge.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span> Stream Paused';
                 }
             } else {
-                terminalPollRateMs = parseInt(val, 10) || 2000;
+                terminalPollRateMs = parseInt(val, 10) || 4000;
                 startTerminalPolling();
+                const badge = document.getElementById('term-transport-badge');
+                if (badge) {
+                    badge.className = 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-50 text-emerald-700 border border-emerald-200';
+                    badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> REST (${terminalPollRateMs/1000}s)`;
+                }
             }
         }
+
+        // Automatic Tab Visibility Quota Guard
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') {
+                stopTerminalPolling();
+            } else if (terminalShopId && terminalPollRateMs !== 'pause') {
+                startTerminalPolling();
+            }
+        });
 
         function toggleTerminalAutoScroll() {
             terminalAutoScroll = !terminalAutoScroll;

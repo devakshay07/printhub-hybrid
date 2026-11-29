@@ -2335,8 +2335,8 @@ def main_polling_loop():
                     last_heartbeat_time = current_time
                     TELEMETRY_DIRTY = False
                     
-            # Send Advanced Telemetry Heartbeat immediately on dirty or every 6 seconds
-            if TELEMETRY_DIRTY or (current_time - last_heartbeat_time >= 6):
+            # Send Advanced Telemetry Heartbeat immediately on dirty/error or every 20s idle (Quota Safe)
+            if TELEMETRY_DIRTY or (current_time - last_heartbeat_time >= 20):
                 printers = get_printers()
                 telemetry_data = get_hardware_telemetry()
                 queue_stats = get_queue_stats()
